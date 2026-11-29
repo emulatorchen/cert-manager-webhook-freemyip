@@ -6,13 +6,17 @@ name: integration-tests
 #                 CleanUp and checks the TXT record actually propagates. No
 #                 certificate is issued. Runs on every pull request.
 #   staging     — the whole path end to end: kind, cert-manager, this chart,
-#                 and a real Let's Encrypt staging certificate. Manual.
+#                 and a real Let's Encrypt staging certificate. Also runs on
+#                 every pull request.
 #
 # The freemyip token and domain are shared with docker-nginx-lego, and freemyip
 # holds exactly one TXT value per domain, so the two tiers must never overlap.
-# One concurrency group covers the whole workflow, and each tier requests a
-# single DNS name — a wildcard plus apex would need two simultaneous challenges
-# on the same name, which freemyip cannot represent.
+# Both jobs join the freemyip-dns group (as release.yaml's integration check
+# does), so one runs at a time across every pull request and release here;
+# each tier requests a single DNS name — a wildcard plus apex would need two
+# simultaneous challenges on the same name, which freemyip cannot represent.
+# GitHub's groups end at the repository, so this does not keep the tests apart
+# from docker-nginx-lego's.
 #
 # Repository variable: FREEMYIP_DOMAIN   e.g. this.freemyip.com
 # Repository secrets (both repo level, neither can publish anything):
@@ -24,8 +28,12 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: freemyip-dns
-  cancel-in-progress: false
+  group: integration-tests-${{ github.ref }}
+  # A new push to a pull request cancels that pull request's older run, so a
+  # superseded commit issues no certificate. Nothing else cancels a running
+  # run; GitHub still drops a waiting run when a newer one of the same group
+  # queues behind it.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -33,8 +41,18 @@ permissions:
 jobs:
   conformance:
     name: "DNS-01 conformance"
+    # A fork's pull request gets no secrets, so it has nothing to test here and
+    # must not take the one waiting place in the freemyip-dns queue below.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-latest
     timeout-minutes: 12
+    # One freemyip TXT record serves every run: wait for any other pull
+    # request's or a release's DNS-01 job to finish first. GitHub keeps one job
+    # waiting per group: a third arrival cancels the one waiting, which then
+    # needs a re-run.
+    concurrency:
+      group: freemyip-dns
+      cancel-in-progress: false
     # No harden-runner here. Even in audit mode it stopped this job's raw UDP
     # DNS with "write: operation not permitted" — the conformance fixture
     # queries a resolver directly rather than going through the system
@@ -135,10 +153,14 @@ jobs:
     # job is to satisfy an ACME challenge should not merge on conformance alone.
     if: |
       always() &&
-      needs.conformance.result != 'cancelled'
+      needs.conformance.result != 'cancelled' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     needs: conformance
     runs-on: ubuntu-latest
     timeout-minutes: 25
+    concurrency:
+      group: freemyip-dns
+      cancel-in-progress: false
     permissions:
       contents: read
     steps:
@@ -285,8 +307,8 @@ jobs:
         run: kubectl delete certificate/e2e -n default --ignore-not-found || true
 
   # One stable context for branch protection, so the ruleset does not have to
-  # name individual jobs. Skips count as success: the conformance tier skips
-  # cleanly on fork pull requests, and the staging tier only runs on dispatch.
+  # name individual jobs. Skips count as success: both tiers skip cleanly on
+  # fork pull requests, which get no secrets.
   integration_status:
     name: "Integration status"
     needs: [conformance, staging_certificate]
