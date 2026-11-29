@@ -26,8 +26,8 @@ warn() { echo "::warning::$*"; }
 need() { local v; for v in "$@"; do [ -n "${!v:-}" ] || die "$v is not set"; done; }
 
 # Constrains anything that reaches a URL, a grep pattern or a shell word.
-plain() { printf '%s' "$1" | grep -qE '^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$'; }
-is_digest() { printf '%s' "$1" | grep -qE '^sha256:[0-9a-f]{64}$'; }
+plain() { grep -qE '^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$' <<< "$1"; }
+is_digest() { grep -qE '^sha256:[0-9a-f]{64}$' <<< "$1"; }
 
 summary() {
   if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then printf '%s\n' "$@" >> "$GITHUB_STEP_SUMMARY"; else printf '%s\n' "$@"; fi
@@ -47,16 +47,18 @@ hub_jwt() {
   u=$(printf '%s' "${HUB_USER:-}" | tr -d '[:space:]')
   p=$(printf '%s' "${HUB_SECRET:-}" | tr -d '[:space:]')
   if [ -z "$u" ] || [ -z "$p" ]; then die "Docker Hub username or credential is empty"; fi
-  body=$(jq -n --arg u "$u" --arg p "$p" '{username:$u, password:$p}')
-  curl -sf --retry 3 --max-time 30 -X POST "https://hub.docker.com/v2/users/login" \
-    -H "Content-Type: application/json" -d "$body" | jq -r '.token // empty'
+  body=$(U="$u" P="$p" jq -n '{username: env.U, password: env.P}')
+  # Over stdin, not the command line, where any process on the runner could
+  # read it. The caller masks the token it gets back.
+  printf '%s' "$body" | curl -sf --retry 3 --max-time 30 -X POST "https://hub.docker.com/v2/users/login" \
+    -H "Content-Type: application/json" --data-binary @- | jq -r '.token // empty'
 }
 
 # The lines between the scan markers of stdin.
 scan_block() { awk -v b="$SCAN_BEGIN" -v e="$SCAN_END" 'index($0,e){f=0} f{print} index($0,b){f=1}'; }
 
 # Whether a scan block names VERSION's image: "`<image>:<version>`, scanned ...".
-shows_version() { scan_block | grep -qF ":${VERSION}\`,"; }
+shows_version() { local b; b=$(scan_block); grep -qF ":${VERSION}\`," <<< "$b"; }
 
 # The scan block a release carries in its notes. Empty when the release has none.
 # Fails when the notes cannot be read, so an outage never passes for "no scan".
@@ -92,7 +94,7 @@ ghcr_tagged() {  # package (URL-encoded)
   if out=$(gh api --paginate "users/${OWNER}/packages/container/$1/versions" \
              --jq "[.[] | select(.metadata.container.tags | index(\"${VERSION}\"))] | length" 2>/dev/null); then
     printf '%s\n' "$out" | awk '{s+=$1} END{print s+0}'
-  elif printf '%s' "$out" | grep -q '"status":"404"'; then
+  elif grep -q '"status":"404"' <<< "$out"; then
     echo 0
   else
     echo unreadable
@@ -105,7 +107,7 @@ index_yaml() {
   local out
   if out=$(gh api "repos/${REPO}/contents/index.yaml?ref=gh-pages" --jq '.content' 2>/dev/null); then
     printf '%s' "$out" | base64 -d
-  elif printf '%s' "$out" | grep -q '"status":"404"'; then
+  elif grep -q '"status":"404"' <<< "$out"; then
     return 0
   else
     return 1

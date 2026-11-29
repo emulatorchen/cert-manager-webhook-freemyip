@@ -44,9 +44,9 @@ jq -e . "$JSON" >/dev/null 2>&1 || { echo "render_scan.sh: $JSON is not valid JS
 
 # The image reference and the date are ours rather than the scanner's, but they
 # are still interpolated into the page, so they are held to the same rule.
-printf '%s' "$IMAGE" | grep -qE '^[A-Za-z0-9][A-Za-z0-9._/-]*:[A-Za-z0-9][A-Za-z0-9._-]*$' \
+grep -qE '^[A-Za-z0-9][A-Za-z0-9._/-]*:[A-Za-z0-9][A-Za-z0-9._-]*$' <<< "$IMAGE" \
   || { echo "render_scan.sh: image reference is not a plain name:tag — '$IMAGE'" >&2; exit 1; }
-printf '%s' "$DATE" | grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' \
+grep -qE '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' <<< "$DATE" \
   || { echo "render_scan.sh: date is not YYYY-MM-DD — '$DATE'" >&2; exit 1; }
 
 # Trivy reports the same CVE once per result set, so a finding in both the OS
@@ -133,16 +133,16 @@ OUT=$(
 # than publish it and find out afterwards. Each check names what it caught.
 fail() { echo "render_scan.sh: refusing to emit — $1" >&2; exit 1; }
 
-if printf '%s' "$OUT" | grep -q '[<>]'; then
+if grep -q '[<>]' <<< "$OUT"; then
   fail "output contains angle brackets; HTML renders on both pages"
 fi
-if printf '%s' "$OUT" | grep -qF '```'; then
+if grep -qF '```' <<< "$OUT"; then
   fail "output contains a code fence, which would break out of the block"
 fi
-if printf '%s' "$OUT" | grep -qiE 'scan:(begin|end)'; then
+if grep -qiE 'scan:(begin|end)' <<< "$OUT"; then
   fail "output contains a scan marker, which would let it escape its block"
 fi
-if printf '%s' "$OUT" | grep -qiE 'javascript:|vbscript:|data:|file:'; then
+if grep -qiE 'javascript:|vbscript:|data:|file:' <<< "$OUT"; then
   fail "output contains a dangerous URL scheme"
 fi
 
@@ -150,7 +150,7 @@ fi
 bad=$(printf '%s' "$OUT" | grep -oE '\]\([^)]*\)' \
       | grep -vE '^\]\(https://nvd\.nist\.gov/vuln/detail/[A-Za-z0-9._-]+\)$' || true)
 if [ -n "$bad" ]; then
-  fail "unexpected link target: $(printf '%s' "$bad" | head -1)"
+  fail "unexpected link target: $(printf '%s' "$bad" | awk 'NR == 1')"
 fi
 
 printf '%s\n' "$OUT"

@@ -98,9 +98,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          latest=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
-                     --limit 100 --json tagName --jq '.[].tagName' \
-                   | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sed 's/^v//' | sort -V | tail -1)
+          # Two steps, so a failed list stops the release (set -e) and only an
+          # empty one means "no release yet".
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+                   --limit 100 --json tagName --jq '.[].tagName')
+          latest=$({ grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$tags" || true; } | sed 's/^v//' | sort -V | tail -1)
           if [ -z "$latest" ]; then
             version="0.1.0"
             echo "no published release yet — starting at ${version}"
@@ -115,7 +117,7 @@ jobs:
             echo "last published release ${latest}, ${BUMP} bump -> ${version}"
           fi
           # Exactly X.Y.Z: it is also what Docker Hub's immutability rule matches.
-          printf '%s' "$version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' \
+          grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' <<< "$version" \
             || { echo "::error::'${version}' is not X.Y.Z"; exit 1; }
           if git ls-remote --exit-code --tags origin "refs/tags/v${version}" >/dev/null 2>&1; then
             echo "tag v${version} already exists — bump the version, or delete the tag to re-release"
@@ -139,8 +141,20 @@ jobs:
           # Read from the gh-pages branch, not the Pages site: the site lags the
           # branch by a build and a CDN cache, so a withdrawal completed minutes
           # ago would still look live there and block a legitimate retry.
-          if gh api "repos/${GITHUB_REPOSITORY}/contents/index.yaml?ref=gh-pages" --jq '.content' 2>/dev/null \
-             | base64 -d | grep -qE "^[[:space:]]+version: ${version}\$"; then
+          #
+          # Read whole before matching: grep -q at the end of a pipe exits on
+          # the first match, the writer then dies of SIGPIPE, and pipefail turns
+          # the match into a miss. And an unreadable index stops the release
+          # instead of passing for an empty one; only a missing file is empty.
+          if out=$(gh api "repos/${GITHUB_REPOSITORY}/contents/index.yaml?ref=gh-pages" --jq '.content' 2>/dev/null); then
+            idx=$(base64 -d <<< "$out")
+          elif grep -q '"status":"404"' <<< "$out"; then
+            idx=""
+          else
+            echo "::error::cannot read index.yaml on gh-pages"
+            exit 1
+          fi
+          if grep -qE "^[[:space:]]+version: ${version}\$" <<< "$idx"; then
             echo "::error::the chart repository already advertises ${version}, left by an earlier attempt that was not rolled back. Run 'Withdraw a release' for ${version}, then release again."
             exit 1
           fi
@@ -195,7 +209,7 @@ jobs:
     # the report read "Security preflight summary summary".
     name: "Security preflight"
     needs: resolve
-    if: always() && needs.resolve.result == 'success'
+    if: ${{ !cancelled() && needs.resolve.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -237,7 +251,7 @@ jobs:
         env:
           NO_COLOR: "1"
         run: |
-          zizmor --format plain --no-online-audits .github/workflows/ 2>&1 \
+          zizmor --format plain --no-online-audits .github/workflows/*.y*ml 2>&1 \
             | sed 's/\x1b\[[0-9;]*m//g' > /tmp/zizmor.txt || true
           actionlint -no-color .github/workflows/*.y*ml 2>&1 \
             | sed 's/\x1b\[[0-9;]*m//g' > /tmp/actionlint.txt || true
@@ -400,6 +414,9 @@ jobs:
           persist-credentials: false
 
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        with:
+          # Pinned: the default buildkit image would boot unpinned.
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 
       - name: Build the webhook image
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
@@ -439,7 +456,9 @@ jobs:
             - --dns01-recursive-nameservers=1.1.1.1:53,8.8.8.8:53
           EOF
 
+          # The same fixed chart version as the pull request test.
           helm upgrade --install cert-manager jetstack/cert-manager \
+            --version v1.21.3 \
             --namespace cert-manager --create-namespace \
             -f /tmp/cm-values.yaml \
             --wait --timeout 10m
@@ -548,6 +567,9 @@ jobs:
           fi
 
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        with:
+          # Pinned: the default buildkit image would boot unpinned.
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
       - name: Build the release image locally for scanning
         uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
         with:
@@ -603,7 +625,7 @@ jobs:
     name: "Package the chart"
     needs: [resolve, security_preflight, verify, workflow_scan, integration_check, scan]
     if: |
-      always() &&
+      !cancelled() &&
       needs.resolve.result == 'success' &&
       needs.verify.result == 'success' &&
       needs.workflow_scan.result == 'success' &&
@@ -719,7 +741,7 @@ jobs:
   release_approval:
     name: "⚠️ Approve to PUBLISH — nothing has been written yet"
     needs: [resolve, release_gate]
-    if: always() && needs.release_gate.result == 'success'
+    if: ${{ !cancelled() && needs.release_gate.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release-approval
@@ -771,7 +793,7 @@ jobs:
   publish_image:
     name: "Push the image by digest"
     needs: [resolve, release_approval]
-    if: always() && needs.release_approval.result == 'success'
+    if: ${{ !cancelled() && needs.release_approval.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: release
@@ -796,7 +818,13 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-qemu-action@96fe6ef7f33517b61c61be40b68a1882f3264fb8 # v4.2.0
+        with:
+          # Pinned: the default, tonistiigi/binfmt:latest, runs privileged unpinned.
+          image: docker.io/tonistiigi/binfmt:qemu-v10.2.3@sha256:400a4873b838d1b89194d982c45e5fb3cda4593fbfd7e08a02e76b03b21166f0
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        with:
+          # Pinned: the default buildkit image would boot unpinned.
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 
       # Credentials go in over stdin rather than as an action input, so they
       # never appear as a literal in the workflow file.
@@ -904,7 +932,7 @@ jobs:
     name: "Publish the chart to the OCI registry"
     needs: [resolve, release_approval, publish_image]
     if: |
-      always() && needs.release_approval.result == 'success' &&
+      !cancelled() && needs.release_approval.result == 'success' &&
       needs.publish_image.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -925,7 +953,7 @@ jobs:
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          printf '%s' "$DIGEST" | grep -qE '^sha256:[0-9a-f]{64}$' \
+          grep -qE '^sha256:[0-9a-f]{64}$' <<< "$DIGEST" \
             || { echo "::error::'${DIGEST}' is not a sha256 digest"; exit 1; }
           # One line, in place. yq would re-serialise the whole file — dropping
           # blank lines and re-indenting comments — so `helm show values` would
@@ -1001,7 +1029,7 @@ jobs:
     name: "Publish the chart repository index"
     needs: [resolve, release_approval, publish_image, publish_chart_oci]
     if: |
-      always() && needs.release_approval.result == 'success' &&
+      !cancelled() && needs.release_approval.result == 'success' &&
       needs.publish_image.result == 'success' &&
       needs.publish_chart_oci.result == 'success'
     runs-on: ubuntu-latest
@@ -1063,7 +1091,7 @@ jobs:
             exit 1
           fi
 
-          printf '%s' "$DIGEST" | grep -qE '^sha256:[0-9a-f]{64}$' \
+          grep -qE '^sha256:[0-9a-f]{64}$' <<< "$DIGEST" \
             || { echo "::error::'${DIGEST}' is not a sha256 digest"; exit 1; }
           # One line, in place. yq would re-serialise the whole file — dropping
           # blank lines and re-indenting comments — so `helm show values` would
@@ -1075,12 +1103,29 @@ jobs:
           [ "$(yq -r '.image.digest' "$v")" = "$DIGEST" ] \
             || { echo "::error::image.digest was not pinned to ${DIGEST}"; exit 1; }
 
+      # The action downloads the cr binary with curl and no checksum, then runs
+      # it with a write token. Installed here instead, checked against the
+      # sha256 in chart-releaser's published checksums.txt; the action skips
+      # its own download when install_dir already exists.
+      - name: Install chart-releaser v1.7.0
+        if: steps.pages.outputs.present == 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 --retry-all-errors -o cr.tar.gz \
+            "https://github.com/helm/chart-releaser/releases/download/v1.7.0/chart-releaser_1.7.0_linux_amd64.tar.gz"
+          echo "121a16d4e38b348decb977b8257d4bddab3323681c1819bab4870603138087cf  cr.tar.gz" | sha256sum -c -
+          mkdir -p "${RUNNER_TEMP}/cr"
+          tar xzf cr.tar.gz -C "${RUNNER_TEMP}/cr" cr
+          rm -f cr.tar.gz
+
       - name: Publish to the GitHub Pages chart repository
         if: steps.pages.outputs.present == 'true'
         uses: helm/chart-releaser-action@cae68fefc6b5f367a0275617c9f83181ba54714f # v1.7.0
         env:
           CR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
+          version: v1.7.0
+          install_dir: ${{ runner.temp }}/cr
           charts_dir: charts
           packages_with_index: true
 
@@ -1244,7 +1289,7 @@ jobs:
   scan_published:
     name: "Scan the published image"
     needs: [resolve, release_approval, publish_image]
-    if: always() && needs.release_approval.result == 'success' && needs.publish_image.result == 'success'
+    if: ${{ !cancelled() && needs.release_approval.result == 'success' && needs.publish_image.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -1261,6 +1306,51 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
         with:
           persist-credentials: false
+
+      # The gate before the approval scans a separate amd64 build. This is the
+      # image people pull, on every platform that was pushed, held to the same
+      # bar. A failure here skips github_release and commit_tag, so the
+      # rollback below takes the release back down.
+      - name: Find each platform's image in the published index
+        id: platforms
+        if: ${{ !inputs.skip_security_scan }}
+        env:
+          IMAGE: ${{ needs.resolve.outputs.ghcr_image }}
+          INDEX: ${{ needs.publish_image.outputs.digest }}
+        run: |
+          set -euo pipefail
+          [[ "$INDEX" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no published digest"; exit 1; }
+          raw=$(docker buildx imagetools inspect --raw "${IMAGE}@${INDEX}")
+          for p in amd64 arm64; do
+            d=$(jq -r --arg a "$p" \
+              'first(.manifests[] | select(.platform.os == "linux" and .platform.architecture == $a) | .digest) // empty' \
+              <<< "$raw")
+            [[ "$d" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::linux/${p} is not in ${IMAGE}@${INDEX}"; exit 1; }
+            echo "linux/${p}: ${d}"
+            echo "${p}=${d}" >> "$GITHUB_OUTPUT"
+          done
+
+      - name: "Gate: linux/amd64 has no fixable ${{ inputs.block_severity }}"
+        if: ${{ !inputs.skip_security_scan }}
+        uses: lhotari/sandboxed-trivy-action@f01374b6cc3bf7264ab238293e94f6db7ada6dd0 # v1.0.2
+        with:
+          scan-ref: ${{ needs.resolve.outputs.ghcr_image }}@${{ steps.platforms.outputs.amd64 }}
+          severity: ${{ inputs.block_severity }}
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          format: table
+          exit-code: 1
+
+      - name: "Gate: linux/arm64 has no fixable ${{ inputs.block_severity }}"
+        if: ${{ !inputs.skip_security_scan }}
+        uses: lhotari/sandboxed-trivy-action@f01374b6cc3bf7264ab238293e94f6db7ada6dd0 # v1.0.2
+        with:
+          scan-ref: ${{ needs.resolve.outputs.ghcr_image }}@${{ steps.platforms.outputs.arm64 }}
+          severity: ${{ inputs.block_severity }}
+          ignore-unfixed: true
+          trivyignores: .trivyignore
+          format: table
+          exit-code: 1
 
       - name: Scan the released image
         uses: lhotari/sandboxed-trivy-action@f01374b6cc3bf7264ab238293e94f6db7ada6dd0 # v1.0.2
@@ -1321,7 +1411,7 @@ jobs:
     # version, so the release list never points at something not yet published.
     needs: [resolve, release_approval, publish_image, publish_chart_oci, publish_chart_index, scan_published]
     if: |
-      always() && needs.release_approval.result == 'success' &&
+      !cancelled() && needs.release_approval.result == 'success' &&
       needs.publish_image.result == 'success' &&
       needs.publish_chart_oci.result == 'success' &&
       needs.publish_chart_index.result == 'success' &&
@@ -1366,9 +1456,9 @@ jobs:
             # v* only. chart-releaser tags cert-manager-webhook-freemyip-<version>
             # minutes earlier in this run; taken as "previous", it would leave
             # the generated notes covering an empty range. On a first release
-            # there is no other v* tag; under bash -e the empty grep would end
-            # the step.
-            prev=$(git tag --sort=-creatordate --list 'v*' | { grep -vxF "$TAG" || true; } | head -1)
+            # there is no other v* tag, and awk prints nothing. awk reads the
+            # whole list: head would stop early and fail the pipe on SIGPIPE.
+            prev=$(git tag --sort=-creatordate --list 'v*' | awk -v t="$TAG" '$0 != t && !f { print; f = 1 }')
             args=(-f tag_name="$TAG")
             if [ -n "$prev" ]; then args+=(-f previous_tag_name="$prev"); fi
             generated=$(gh api "repos/${REPO}/releases/generate-notes" "${args[@]}" --jq '.body') \
@@ -1450,7 +1540,7 @@ jobs:
     name: "Move latest to the released version"
     needs: [resolve, release_approval, publish_image, github_release]
     if: |
-      always() && needs.release_approval.result == 'success' &&
+      !cancelled() && needs.release_approval.result == 'success' &&
       needs.publish_image.result == 'success' &&
       needs.github_release.result == 'success'
     runs-on: ubuntu-latest
@@ -1464,6 +1554,9 @@ jobs:
         with:
           egress-policy: audit
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        with:
+          # Pinned: the default buildkit image would boot unpinned.
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 
       - name: Log in to ghcr.io
         env:
@@ -1528,7 +1621,7 @@ jobs:
     name: "Refresh the Docker Hub page"
     needs: [resolve, release_approval, promote_latest, scan_published]
     if: |
-      always() && needs.promote_latest.result == 'success' &&
+      !cancelled() && needs.promote_latest.result == 'success' &&
       needs.scan_published.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1571,7 +1664,7 @@ jobs:
     name: "Open or update an issue per CVE"
     needs: [resolve, release_approval, promote_latest, scan_published]
     if: |
-      always() && needs.promote_latest.result == 'success' &&
+      !cancelled() && needs.promote_latest.result == 'success' &&
       needs.scan_published.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1619,7 +1712,7 @@ jobs:
               .Results[]?.Vulnerabilities[]? |
               select(.VulnerabilityID == $cve) |
               "\(.Severity)\t\(.PkgName)\t\(.FixedVersion // "unknown")"
-            ' trivy-released.json | head -1)
+            ' trivy-released.json | awk 'NR == 1')
             [ -z "$row" ] && continue
             severity=$(printf '%s' "$row" | cut -f1)
             pkg=$(printf '%s' "$row" | cut -f2)
@@ -1629,7 +1722,7 @@ jobs:
             [ "$fixed" = "unknown" ] && labels="${labels},no-fix-available"
 
             existing=$(printf '%s' "$open_issues" | jq -r --arg cve "$cve" \
-              '.[] | select(.title | contains($cve)) | .number' | head -1)
+              '.[] | select(.title | contains($cve)) | .number' | awk 'NR == 1')
 
             if [ -n "$existing" ]; then
               gh issue comment "$existing" --repo "$REPO" \
@@ -1661,7 +1754,7 @@ jobs:
     name: "Commit: create the Docker Hub version tag"
     needs: [resolve, publish_image, publish_chart_oci, publish_chart_index, scan_published, github_release, promote_latest, dockerhub_description, record_cves]
     if: |
-      always() &&
+      !cancelled() &&
       needs.publish_image.result == 'success' &&
       needs.publish_chart_oci.result == 'success' &&
       needs.publish_chart_index.result == 'success' &&
@@ -1680,6 +1773,9 @@ jobs:
         with:
           egress-policy: audit
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        with:
+          # Pinned: the default buildkit image would boot unpinned.
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
 
       - name: Log in to Docker Hub
         env:
@@ -1900,6 +1996,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        with:
+          # Pinned: the default buildkit image would boot unpinned.
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
       - name: Move latest back, or remove it
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -1952,6 +2051,9 @@ jobs:
         with:
           persist-credentials: false
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+        with:
+          # Pinned: the default buildkit image would boot unpinned.
+          driver-opts: image=moby/buildkit:v0.35.1@sha256:baf6138eb8c37644800c7c913fba051e840ebb9ba13eaf92d92ef9a1712d0b4c
       - name: Delete the chart, then the image, on ghcr
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

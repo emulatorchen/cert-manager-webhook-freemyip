@@ -57,7 +57,7 @@ if meta=$(gh api "repos/${REPO}/contents/index.yaml?ref=gh-pages" 2>/dev/null); 
   else
     echo "index.yaml does not advertise ${VERSION}"
   fi
-elif printf '%s' "$meta" | grep -q '"status":"404"'; then
+elif grep -q '"status":"404"' <<< "$meta"; then
   echo "no index.yaml on gh-pages"
 else
   die "cannot read index.yaml on gh-pages"
@@ -72,7 +72,7 @@ fi
 
 # Read back: success has to mean what the step's name says.
 idx=$(index_yaml) || die "cannot read index.yaml back"
-if printf '%s\n' "$idx" | grep -qE "^[[:space:]]+version: ${VERSION}\$"; then
+if grep -qE "^[[:space:]]+version: ${VERSION}\$" <<< "$idx"; then
   die "index.yaml still advertises ${VERSION} after the update"
 fi
 rm -rf "$work"

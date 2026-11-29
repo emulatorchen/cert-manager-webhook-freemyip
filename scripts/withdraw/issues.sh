@@ -30,8 +30,8 @@ issues=$(gh issue list --repo "$REPO" --label security --state open --limit 200 
 while IFS= read -r n; do
   [ -n "$n" ] || continue
   title=$(printf '%s' "$issues" | jq -r --argjson n "$n" '.[] | select(.number == $n) | .title')
-  cve=$(printf '%s' "$title" | grep -oE '(CVE|GHSA|GO)-[0-9A-Za-z-]+' | head -1)
-  if [ -n "$cve" ] && [ -n "${PREV:-}" ] && printf '%s\n' "$live" | grep -qxF "$cve"; then
+  cve=$(printf '%s' "$title" | grep -oE '(CVE|GHSA|GO)-[0-9A-Za-z-]+' | awk 'NR == 1')
+  if [ -n "$cve" ] && [ -n "${PREV:-}" ] && grep -qxF "$cve" <<< "$live"; then
     body=$(printf '%s' "$issues" | jq -r --argjson n "$n" '.[] | select(.number == $n) | .body')
     body=${body//"$marker"/"**Detected in release:** \`v${PREV}\`"}
     if gh issue edit "$n" --repo "$REPO" --body "$body" >/dev/null \

@@ -74,7 +74,7 @@ attestations() {
   local out
   if out=$(gh api "repos/${REPO}/attestations/${DIGEST}" --jq '.attestations | length' 2>/dev/null); then
     echo "$out"
-  elif printf '%s' "$out" | grep -q '"status":"404"'; then
+  elif grep -q '"status":"404"' <<< "$out"; then
     echo 0
   else
     echo unreadable

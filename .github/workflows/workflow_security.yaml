@@ -16,7 +16,10 @@ on:
 
 concurrency:
   group: workflow-security-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  # A new push to a pull request cancels that pull request's older run.
+  # Nothing else cancels a running run; GitHub still drops a waiting run
+  # when a newer one of the same group queues behind it.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
@@ -50,7 +53,17 @@ jobs:
           echo "${RUNNER_TEMP}/bin" >> "$GITHUB_PATH"
 
       - name: Scan
-        run: zizmor --format sarif .github/workflows/ > zizmor.sarif 2>/dev/null || true
+        run: |
+          # Files, not the directory: given a directory, zizmor skips what a
+          # .gitignore lists. 0 is clean and 10-14 are findings by severity;
+          # anything else means zizmor did not finish, and the delta below
+          # would then find nothing new.
+          rc=0
+          zizmor --format sarif --strict-collection .github/workflows/*.y*ml > zizmor.sarif || rc=$?
+          if [ "$rc" -ne 0 ] && { [ "$rc" -lt 10 ] || [ "$rc" -gt 14 ]; }; then
+            echo "::error::zizmor did not complete (exit ${rc})"
+            exit 1
+          fi
 
       - name: Upload results
         if: always()
@@ -68,7 +81,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           git worktree add /tmp/base-wt "origin/${BASE_REF}" --quiet 2>/dev/null || true
-          zizmor --format sarif /tmp/base-wt/.github/workflows/ > /tmp/base.sarif 2>/dev/null || true
+          zizmor --format sarif /tmp/base-wt/.github/workflows/*.y*ml > /tmp/base.sarif 2>/dev/null || true
           git worktree remove /tmp/base-wt --force 2>/dev/null || true
 
           fp() {
@@ -115,7 +128,7 @@ jobs:
           CID=$(gh api "repos/${REPO}/issues/${PR}/comments" \
             --jq '.[] | select(.body | startswith("<!-- workflow-security-zizmor -->")) | .id' \
             2>/dev/null) || CID=""
-          CID=$(printf '%s\n' "$CID" | head -1)
+          CID=$(printf '%s\n' "$CID" | awk 'NR == 1')
           if [ -n "$CID" ]; then
             gh api --method PATCH "repos/${REPO}/issues/comments/${CID}" -F body=@/tmp/body.txt >/dev/null
           else

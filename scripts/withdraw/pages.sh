@@ -23,7 +23,7 @@ fi
 
 work=$(mktemp -d)
 for name in index.html robots.txt sitemap.xml; do
-  c=$(git log origin/gh-pages -F --grep="${name} for ${VERSION}" --format=%H -- "$name" | head -1)
+  c=$(git log origin/gh-pages -F --grep="${name} for ${VERSION}" --format=%H -- "$name" | awk 'NR == 1')
   if [ -z "$c" ]; then
     echo "${name}: not changed by ${VERSION}"
     continue

@@ -22,6 +22,57 @@ ok()    { printf '  ok    %s\n' "$1"; }
 bad()   { printf '  FAIL  %s\n' "$1"; FAIL=1; }
 head_() { printf '\n== %s ==\n' "$1"; }
 
+# triggers <file>: the names of a workflow's triggers, one per line. Accepts a
+# quoted "on", a block of trigger keys (quoted or not), a scalar, an inline list
+# (also spread over several lines) and an inline map.
+triggers() {
+  awk '
+    function emit(v,    n, a, i, k) {
+      gsub(/[][{},]/, " ", v); n = split(v, a, " ")
+      for (i = 1; i <= n; i++) {
+        k = a[i]
+        if (k ~ /:$/) { sub(/:$/, "", k); print k }
+        else if (k != "") print k
+      }
+    }
+    { line = $0; if (line ~ /^ *#/) next; sub(/[ ]+#.*$/, "", line); gsub(/["\047]/, "", line) }
+    inl { buf = buf " " line; if (line ~ /\]/) { emit(buf); inl = 0 }; next }
+    !o && line ~ /^on:/ {
+      v = line; sub(/^on: */, "", v)
+      if (v ~ /^\[/ && v !~ /\]/) { inl = 1; buf = v; next }
+      if (v != "") { emit(v); exit }
+      o = 1; next
+    }
+    o && line ~ /^[^ ]/ { exit }
+    o && match(line, /^  [A-Za-z_]+ *:/) { k = substr(line, RSTART, RLENGTH); gsub(/[ :]/, "", k); print k }
+  ' "$1" | sort -u
+}
+
+# ── 0. the workflow directory holds only plain workflow files ────────────────
+# Every rule below reads "$WF"/*.y*ml as text, and that glob skips a hidden
+# file (.x.yml). Carriage returns or a byte-order mark change what the text
+# rules see, not what GitHub runs. A symlink or a stray file such as a
+# .gitignore is no workflow at all.
+head_ "Workflow files are plain files the rules can read"
+# A function, not a loop inside $( ): bash 3.2 cannot parse a case there.
+plain_files() {
+  local f n
+  for f in "$WF"/* "$WF"/.[!.]* "$WF"/..?*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    n=$(basename "$f")
+    if [ -L "$f" ] || [ ! -f "$f" ]; then echo "  FAIL  ${n}: not a regular file"; continue; fi
+    case "$n" in
+      .*.yml|.*.yaml) echo "  FAIL  ${n}: hidden, so the rules would not read it"; continue ;;
+      *.yml|*.yaml)   ;;
+      *)              echo "  FAIL  ${n}: not a workflow file"; continue ;;
+    esac
+    if LC_ALL=C grep -q "$(printf '\r')" "$f"; then echo "  FAIL  ${n}: carriage returns"; fi
+    if [ "$(head -c 3 "$f" | od -An -tx1 | tr -d ' \n')" = "efbbbf" ]; then echo "  FAIL  ${n}: byte-order mark"; fi
+  done
+}
+plain=$(plain_files)
+if [ -n "$plain" ]; then printf '%s\n' "$plain"; FAIL=1; else ok "only plain .yml/.yaml files"; fi
+
 # ── 1. actionlint (also validates YAML syntax) ───────────────────────────────
 head_ "actionlint / YAML syntax"
 if command -v actionlint >/dev/null 2>&1; then
@@ -41,8 +92,8 @@ grep -rh 'uses:' "$WF" 2>/dev/null | while IFS= read -r line; do
   ref=$(printf '%s' "$line" | sed 's/.*uses:[[:space:]]*//; s/[[:space:]]*#.*//')
   case "$ref" in ./*|docker://*|'') continue ;; esac
   sha=${ref##*@}
-  if printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$'; then
-    printf '%s' "$line" | grep -q '#' \
+  if grep -qE '^[0-9a-f]{40}$' <<< "$sha"; then
+    grep -q '#' <<< "$line" \
       && printf '  ok    %s\n' "$ref" \
       || printf '  FAIL  %s pinned but has no version comment\n' "$ref"
   else
@@ -50,6 +101,92 @@ grep -rh 'uses:' "$WF" 2>/dev/null | while IFS= read -r line; do
   fi
 done > /tmp/_pin.txt
 cat /tmp/_pin.txt; grep -q FAIL /tmp/_pin.txt && FAIL=1; rm -f /tmp/_pin.txt
+
+# ── 2b. build helper images pinned by digest ─────────────────────────────────
+#
+# A pinned action can still run an unpinned image. setup-qemu starts
+# tonistiigi/binfmt:latest privileged by default, and that image registers the
+# interpreters every non-native RUN step of a multi-arch build goes through;
+# setup-buildx boots a moby/buildkit image that does the build itself. A
+# replaced image could change what gets built and still be attested, so both
+# must name their image by digest, and nothing else may set QEMU or buildx up.
+#
+# Read line by line, so the rule is defensive about form: comments decide
+# nothing, keys may be quoted, a step ends where the indentation falls back to
+# its dash, only inputs under the step's own with: count, and every buildkit
+# image= in driver-opts must be pinned, not just one of them.
+head_ "Build helper images pinned by digest"
+for f in "$WF"/*.y*ml; do
+  awk -v F="$(basename "$f")" '
+    function ind(s) { match(s, /^ */); return RLENGTH }
+    function pinned(s) { return match(s, /@sha256:[0-9a-f]+/) && RLENGTH == 72 }
+    function report(good, what, okmsg, badmsg) {
+      printf "  %s  %s:%d %s %s\n", (good ? "ok  " : "FAIL"), F, start, what, (good ? okmsg : badmsg)
+    }
+    function close_step() {
+      if (kind == "qemu")
+        report(img_ok && !img_bad, "setup-qemu", "image pinned",
+               "without a digest-pinned image: (tonistiigi/binfmt:<tag>@sha256:...)")
+      else if (kind == "buildx")
+        report(img_ok && !img_bad, "setup-buildx", "buildkit pinned",
+               "without a digest-pinned buildkit image (driver-opts: image=moby/buildkit:<tag>@sha256:...)")
+      kind = ""; img_ok = 0; img_bad = 0; with_ind = -1; dopts_ind = -1
+    }
+    # One input value: image (qemu) or every image= in driver-opts (buildx).
+    function check_value(key, v,    rest) {
+      if (kind == "qemu" && key == "image") { if (pinned(v)) img_ok = 1; else img_bad = 1 }
+      if (kind == "buildx" && key == "driver-opts") {
+        rest = v
+        # Keep the match position: pinned() calls match() itself and would
+        # reset RSTART/RLENGTH, and this loop would never move forward.
+        while (match(rest, /image=[^ ,]+/)) {
+          s = RSTART; l = RLENGTH
+          if (pinned(substr(rest, s, l))) img_ok = 1; else img_bad = 1
+          rest = substr(rest, s + l)
+        }
+      }
+    }
+    BEGIN { with_ind = -1; dopts_ind = -1; last_dash = -1 }
+    {
+      line = $0
+      if (line ~ /^ *#/ || line ~ /^ *$/) next
+      sub(/[ ]+#.*$/, "", line); gsub(/["\047]/, "", line)
+      i = ind(line)
+      if (kind != "" && i <= step_ind) close_step()
+      if (line ~ /^ *- /) last_dash = i
+      if (match(line, /uses: *[^ ,}]+/)) {
+        u = substr(line, RSTART, RLENGTH); sub(/uses: */, "", u); a = tolower(u); sub(/@.*/, "", a)
+        if (a == "docker/setup-qemu-action" || a == "docker/setup-buildx-action") {
+          kind = (a ~ /qemu/) ? "qemu" : "buildx"; start = NR
+          step_ind = (line ~ /^ *- /) ? i : last_dash
+          # A flow-style with: { ... } on the same line.
+          if (match(line, /with: *\{.*\}/)) {
+            w = substr(line, RSTART, RLENGTH)
+            if (match(w, /image: *[^,}]+/)) check_value("image", substr(w, RSTART + 6, RLENGTH - 6))
+            if (match(w, /driver-opts: *[^,}]+/)) check_value("driver-opts", substr(w, RSTART + 12, RLENGTH - 12))
+          }
+        } else if (a ~ /qemu|buildx/) {
+          printf "  FAIL  %s:%d %s sets up QEMU or buildx itself; use the pinned docker/setup-* steps\n", F, NR, u
+        }
+        next
+      }
+      if (kind == "") next
+      if (with_ind >= 0 && i <= with_ind) { with_ind = -1; dopts_ind = -1 }
+      if (dopts_ind >= 0 && i <= dopts_ind) dopts_ind = -1
+      if (line ~ /^ *with: *$/) { with_ind = i; next }
+      if (with_ind < 0) next
+      if (dopts_ind >= 0) { check_value("driver-opts", line); next }
+      if (match(line, /^ *[A-Za-z_-]+ *:/)) {
+        key = substr(line, RSTART, RLENGTH); gsub(/[ :]/, "", key)
+        v = line; sub(/^ *[A-Za-z_-]+ *: */, "", v)
+        if (key == "driver-opts" && v ~ /^[|>]/) { dopts_ind = i; next }
+        check_value(key, v)
+      }
+    }
+    END { if (kind != "") close_step() }
+  ' "$f"
+done > /tmp/_img.txt
+cat /tmp/_img.txt; grep -q FAIL /tmp/_img.txt && FAIL=1; rm -f /tmp/_img.txt
 
 # ── 3. no workflow-level write permission (must be job-scoped) ───────────────
 head_ "Rule 4 — write permissions are job-scoped"
@@ -66,7 +203,7 @@ done
 # ── 4. no publish credentials in pull_request-triggered workflows ────────────
 head_ "Rule 2 — no publish credentials in PR-triggered workflows"
 for f in "$WF"/*.y*ml; do
-  awk '/^on:/{o=1;next} /^[^[:space:]]/{o=0} o' "$f" | grep -q 'pull_request' || continue
+  grep -q 'pull_request' <<< "$(awk '/^on:/{o=1;next} /^[^[:space:]]/{o=0} o' "$f")" || continue
   # Needles are written with an explicit space class before the colon so this
   # line does not itself look like a leaked credential to the outbound guard.
   hits=$(grep -nE 'password[[:space:]]*:|NODE_AUTH[_]TOKEN|PYPI_API[_]TOKEN|OSSRH[_]PASSWORD|push:[[:space:]]*true' "$f")
@@ -135,7 +272,7 @@ if [ -d docs/pages ]; then
     # An inline <script> is allowed only for ld+json. -F, not a regex: `\+` in a
     # basic regular expression means "one or more d", not a literal plus, which
     # made this flag the very page it was written to allow.
-    if grep -qiE '<script' "$f" && grep -iE '<script' "$f" | grep -qvF 'application/ld+json'; then
+    if grep -qiE '<script' "$f" && grep -qvF 'application/ld+json' <<< "$(grep -iE '<script' "$f")"; then
       bad="${bad} inline-script"
     fi
     if [ -z "$bad" ]; then ok "$(basename "$f"): inert"; else bad "$(basename "$f"):${bad}"; fi
@@ -270,14 +407,18 @@ done
 # ── 9. release workflow is human-triggered only ──────────────────────────────
 # A tag push is not an explicit release decision: anything that can create a
 # ref can start it. workflow_dispatch forces a person to press the button.
-head_ "Rule 3 — release runs only on workflow_dispatch"
-for f in "$WF"/release.y*ml; do
+#
+# Withdrawing a release deletes published tags, so it is held to the same rule,
+# and any trigger but workflow_dispatch counts: workflow_run, repository_dispatch
+# or pull_request_target start a run that no person chose just as push does.
+head_ "Rule 3 — release and withdraw run only on workflow_dispatch"
+for f in "$WF"/release.y*ml "$WF"/withdraw_release.y*ml; do
   [ -e "$f" ] || continue
-  trig=$(awk '/^on:/{o=1;next} /^[^[:space:]]/{o=0} o' "$f")
-  printf '%s' "$trig" | grep -q 'workflow_dispatch' || bad "$(basename "$f"): no workflow_dispatch trigger"
-  if printf '%s' "$trig" | grep -qE '^[[:space:]]*(push|pull_request|schedule):'; then
-    bad "$(basename "$f"): has an automatic trigger — publishing must be human-initiated"
-    printf '%s\n' "$trig" | grep -E '^[[:space:]]*(push|pull_request|schedule):' | sed 's/^/        /'
+  trig=$(triggers "$f")
+  grep -qx 'workflow_dispatch' <<< "$trig" || bad "$(basename "$f"): no workflow_dispatch trigger"
+  other=$(grep -v '^$' <<< "$trig" | grep -vx 'workflow_dispatch' | tr '\n' ' ' | sed 's/ $//')
+  if [ -n "$other" ]; then
+    bad "$(basename "$f"): triggers other than workflow_dispatch: ${other}"
   else
     ok "$(basename "$f"): workflow_dispatch only"
   fi
@@ -508,22 +649,24 @@ else bad "a job calls another workflow — its environment secrets would not arr
 callable=$(grep -lE '^[[:space:]]+workflow_call:' "$WF"/*.y*ml 2>/dev/null || true)
 if [ -z "$callable" ]; then ok "no workflow is callable"; else bad "callable workflows: ${callable}"; fi
 
-# ── 12e. a failed gh api call is judged by its exit status ───────────────────
+# ── 12e. a failed gh call is judged by its exit status ───────────────────────
 # On an error, gh prints the response body — the error JSON — to stdout. So
 # `x=$(gh api ... || true)` or `|| echo 0` keeps that error text as if it were
 # the answer: a missing file's error read as its sha, a 404 read as a count.
+# Every gh subcommand, not only gh api: `gh pr list ... || true` reads a
+# failure as an empty list just the same.
 # Continuation lines are joined first, so a call split over lines is caught.
-head_ "gh api results are judged by exit status, never by a fallback in the substitution"
+head_ "gh results are judged by exit status, never by a fallback in the substitution"
 for f in "$WF"/*.y*ml scripts/*.sh scripts/withdraw/*.sh; do
   awk -v F="$f" '
     # Comments are prose, and may quote the pattern — as this rule does.
     buf == "" && /^[[:space:]]*#/ { next }
     { line = $0; if (buf != "") { buf = buf " " line } else { buf = line; start = NR } }
     /\\$/ { sub(/\\$/, "", buf); next }
-    { if (buf ~ /\$\(gh api/ && buf ~ /\|\|[[:space:]]*(true|echo)[^)]*\)/) printf "%s:%d\n", F, start; buf = "" }
+    { if (buf ~ /\$\(gh [a-z]/ && buf ~ /\|\|[[:space:]]*(true|echo)[^)]*\)/) printf "%s:%d\n", F, start; buf = "" }
   ' "$f"
 done > /tmp/_ghfb.txt
-if [ -s /tmp/_ghfb.txt ]; then bad "gh api with an in-substitution fallback:"; sed 's/^/        /' /tmp/_ghfb.txt; else ok "none"; fi
+if [ -s /tmp/_ghfb.txt ]; then bad "gh with an in-substitution fallback:"; sed 's/^/        /' /tmp/_ghfb.txt; else ok "none"; fi
 rm -f /tmp/_ghfb.txt
 
 # ── 12f. every undo job waits for its own approval ───────────────────────────
@@ -625,7 +768,16 @@ fi
 # softer setting reports everything and just does not fail the build.
 head_ "zizmor (blocking at ${BLOCK_SEVERITY:-CRITICAL})"
 if command -v zizmor >/dev/null 2>&1; then
-  zizmor --format plain --no-online-audits "$WF" > /tmp/_zz.txt 2>&1
+  # Files, not the directory: given a directory zizmor skips whatever a
+  # .gitignore lists, and --strict-collection fails on a file it cannot parse
+  # instead of skipping it with a warning.
+  zizmor --format plain --no-online-audits --strict-collection "$WF"/*.y*ml > /tmp/_zz.txt 2>&1
+  zz_rc=$?
+  # 0 is clean and 10-14 are findings by severity; anything else means zizmor
+  # did not finish, and an audit that did not run must not read as a pass.
+  if [ "$zz_rc" -ne 0 ] && { [ "$zz_rc" -lt 10 ] || [ "$zz_rc" -gt 14 ]; }; then
+    bad "zizmor did not complete (exit ${zz_rc}):"; sed -n '1,20s/^/        /p' /tmp/_zz.txt
+  fi
 
   if grep -qE '^error\[' /tmp/_zz.txt; then
     bad "error-level findings:"; grep -E '^error\[' /tmp/_zz.txt | sed 's/^/        /'

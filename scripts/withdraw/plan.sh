@@ -14,7 +14,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 
 need VERSION HUB_REPO REPO OWNER GH_TOKEN ACTOR
 plain "$VERSION" || die "'${VERSION}' is not a plain version string"
-printf '%s' "$HUB_REPO" | grep -qE '^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$' \
+grep -qE '^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$' <<< "$HUB_REPO" \
   || die "DOCKERHUB_REPOSITORY '${HUB_REPO}' is not owner/name"
 ghcr="ghcr.io/$(lower "$REPO")"
 hub="docker.io/${HUB_REPO}"
@@ -93,7 +93,7 @@ row 2 "\"Latest release\" marker" "-" "**moves to** ${prev:+v}${prev:-nothing, n
 
 # 3. The chart repository index.
 if idx=$(index_yaml); then
-  if printf '%s\n' "$idx" | grep -qE "^[[:space:]]+version: ${VERSION}\$"; then
+  if grep -qE "^[[:space:]]+version: ${VERSION}\$" <<< "$idx"; then
     row 3 "Helm index entry and .tgz" "advertised" "**remove**"; found=1
   else
     row 3 "Helm index entry" "not advertised" "nothing to do"
@@ -111,7 +111,7 @@ if [ -n "$digest" ]; then
   if [ "$code" = "200" ]; then
     immutable=$(curl -s --retry 3 --max-time 30 "https://hub.docker.com/v2/repositories/${HUB_REPO}/" \
       | jq -r --arg v "$VERSION" '.immutable_tags_settings | select(.enabled == true) | .rules[]? as $r | select($v | test($r)) | $r' \
-      | head -1)
+      | awk 'NR == 1')
   fi
   if [ "$code" != "200" ]; then
     row 5 "Docker Hub \`${VERSION}\`" "no version tag" "nothing to do"
