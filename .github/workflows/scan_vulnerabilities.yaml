@@ -233,6 +233,11 @@ jobs:
     environment: cve-autofix
     permissions:
       contents: read
+      # GITHUB_TOKEN, not the PAT: reads the open security pull requests to
+      # skip CVEs already being fixed, and comments on a CVE's issue when its
+      # pin cannot be installed. Without these the calls failed silently.
+      pull-requests: read
+      issues: write
     steps:
       - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
         with:
@@ -290,9 +295,18 @@ jobs:
           platforms="linux/amd64,linux/arm64"
           echo "today=${today}" >> "$GITHUB_OUTPUT"
 
-          covered=$(gh pr list --repo "$REPO" --label security --state open \
-            --json body --limit 100 2>/dev/null \
-            | jq -r '.[].body // ""' | grep -oE 'CVE-[0-9]+-[0-9]+' | sort -u || true)
+          # Judged by exit status: a failed list must stop the step, not read as
+          # "nothing covered" and propose every pin again.
+          prs=$(gh pr list --repo "$REPO" --label security --state open --json body --limit 100) \
+            || { echo "::error::cannot list the open security pull requests"; exit 1; }
+          covered=$(jq -r '.[].body // ""' <<< "$prs" | grep -oE 'CVE-[0-9]+-[0-9]+' | sort -u || true)
+
+          # Trivy's package names and versions go into a RUN line of the
+          # proposed Dockerfile, so anything that is not a plain apk name and
+          # version is left out rather than written there.
+          cve_re='^CVE-[0-9]+-[0-9]+$'
+          pkg_re='^[a-z0-9][a-z0-9._+-]*$'
+          ver_re='^[0-9A-Za-z][0-9A-Za-z._+~-]*$'
 
           # Fixable OS-package findings only. Go module CVEs belong to Dependabot,
           # and a CVE with no fixed version cannot be pinned to anything.
@@ -300,6 +314,10 @@ jobs:
           cve_map=""
           while IFS=$'\t' read -r cve pkg fixed; do
             [ -z "$cve" ] && continue
+            if ! [[ $cve =~ $cve_re && $pkg =~ $pkg_re && $fixed =~ $ver_re ]]; then
+              echo "::warning::a finding with an unexpected id, package name or version was left out"
+              continue
+            fi
             grep -qx "$cve" <<< "$covered" && continue
             fixes="${fixes} ${pkg}=${fixed}"
             cve_map="${cve_map} ${cve}:${pkg}=${fixed}"
@@ -344,10 +362,16 @@ jobs:
               name=${pin%%=*}
               num=$(printf '%s' "$cve_map" | tr ' ' '\n' | grep ":${name}=" | cut -d: -f1 | awk 'NR == 1')
               if [ -n "$num" ]; then
-                issue=$(gh issue list --repo "$REPO" --label security --state open \
-                  --search "$num" --json number --jq '.[0].number' 2>/dev/null || true)
-                [ -n "$issue" ] && gh issue comment "$issue" --repo "$REPO" \
-                  --body "Auto-fix blocked: \`${pin}\` is not installable on all published platforms (\`${platforms}\`), so the pin was skipped."
+                if issue=$(gh issue list --repo "$REPO" --label security --state open \
+                     --search "$num" --json number --jq '.[0].number // empty'); then
+                  if [ -n "$issue" ]; then
+                    gh issue comment "$issue" --repo "$REPO" \
+                      --body "Auto-fix blocked: \`${pin}\` is not installable on all published platforms (\`${platforms}\`), so the pin was skipped." \
+                      || echo "::warning::could not comment on issue #${issue}"
+                  fi
+                else
+                  echo "::warning::could not look up the issue for ${num}"
+                fi
               fi
             fi
           done

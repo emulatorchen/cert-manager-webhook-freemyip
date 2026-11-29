@@ -22,6 +22,57 @@ ok()    { printf '  ok    %s\n' "$1"; }
 bad()   { printf '  FAIL  %s\n' "$1"; FAIL=1; }
 head_() { printf '\n== %s ==\n' "$1"; }
 
+# triggers <file>: the names of a workflow's triggers, one per line. Accepts a
+# quoted "on", a block of trigger keys (quoted or not), a scalar, an inline list
+# (also spread over several lines) and an inline map.
+triggers() {
+  awk '
+    function emit(v,    n, a, i, k) {
+      gsub(/[][{},]/, " ", v); n = split(v, a, " ")
+      for (i = 1; i <= n; i++) {
+        k = a[i]
+        if (k ~ /:$/) { sub(/:$/, "", k); print k }
+        else if (k != "") print k
+      }
+    }
+    { line = $0; if (line ~ /^ *#/) next; sub(/[ ]+#.*$/, "", line); gsub(/["\047]/, "", line) }
+    inl { buf = buf " " line; if (line ~ /\]/) { emit(buf); inl = 0 }; next }
+    !o && line ~ /^on:/ {
+      v = line; sub(/^on: */, "", v)
+      if (v ~ /^\[/ && v !~ /\]/) { inl = 1; buf = v; next }
+      if (v != "") { emit(v); exit }
+      o = 1; next
+    }
+    o && line ~ /^[^ ]/ { exit }
+    o && match(line, /^  [A-Za-z_]+ *:/) { k = substr(line, RSTART, RLENGTH); gsub(/[ :]/, "", k); print k }
+  ' "$1" | sort -u
+}
+
+# ── 0. the workflow directory holds only plain workflow files ────────────────
+# Every rule below reads "$WF"/*.y*ml as text, and that glob skips a hidden
+# file (.x.yml). Carriage returns or a byte-order mark change what the text
+# rules see, not what GitHub runs. A symlink or a stray file such as a
+# .gitignore is no workflow at all.
+head_ "Workflow files are plain files the rules can read"
+# A function, not a loop inside $( ): bash 3.2 cannot parse a case there.
+plain_files() {
+  local f n
+  for f in "$WF"/* "$WF"/.[!.]* "$WF"/..?*; do
+    [ -e "$f" ] || [ -L "$f" ] || continue
+    n=$(basename "$f")
+    if [ -L "$f" ] || [ ! -f "$f" ]; then echo "  FAIL  ${n}: not a regular file"; continue; fi
+    case "$n" in
+      .*.yml|.*.yaml) echo "  FAIL  ${n}: hidden, so the rules would not read it"; continue ;;
+      *.yml|*.yaml)   ;;
+      *)              echo "  FAIL  ${n}: not a workflow file"; continue ;;
+    esac
+    if LC_ALL=C grep -q "$(printf '\r')" "$f"; then echo "  FAIL  ${n}: carriage returns"; fi
+    if [ "$(head -c 3 "$f" | od -An -tx1 | tr -d ' \n')" = "efbbbf" ]; then echo "  FAIL  ${n}: byte-order mark"; fi
+  done
+}
+plain=$(plain_files)
+if [ -n "$plain" ]; then printf '%s\n' "$plain"; FAIL=1; else ok "only plain .yml/.yaml files"; fi
+
 # ── 1. actionlint (also validates YAML syntax) ───────────────────────────────
 head_ "actionlint / YAML syntax"
 if command -v actionlint >/dev/null 2>&1; then
@@ -356,14 +407,18 @@ done
 # ── 9. release workflow is human-triggered only ──────────────────────────────
 # A tag push is not an explicit release decision: anything that can create a
 # ref can start it. workflow_dispatch forces a person to press the button.
-head_ "Rule 3 — release runs only on workflow_dispatch"
-for f in "$WF"/release.y*ml; do
+#
+# Withdrawing a release deletes published tags, so it is held to the same rule,
+# and any trigger but workflow_dispatch counts: workflow_run, repository_dispatch
+# or pull_request_target start a run that no person chose just as push does.
+head_ "Rule 3 — release and withdraw run only on workflow_dispatch"
+for f in "$WF"/release.y*ml "$WF"/withdraw_release.y*ml; do
   [ -e "$f" ] || continue
-  trig=$(awk '/^on:/{o=1;next} /^[^[:space:]]/{o=0} o' "$f")
-  grep -q 'workflow_dispatch' <<< "$trig" || bad "$(basename "$f"): no workflow_dispatch trigger"
-  if grep -qE '^[[:space:]]*(push|pull_request|schedule):' <<< "$trig"; then
-    bad "$(basename "$f"): has an automatic trigger — publishing must be human-initiated"
-    printf '%s\n' "$trig" | grep -E '^[[:space:]]*(push|pull_request|schedule):' | sed 's/^/        /'
+  trig=$(triggers "$f")
+  grep -qx 'workflow_dispatch' <<< "$trig" || bad "$(basename "$f"): no workflow_dispatch trigger"
+  other=$(grep -v '^$' <<< "$trig" | grep -vx 'workflow_dispatch' | tr '\n' ' ' | sed 's/ $//')
+  if [ -n "$other" ]; then
+    bad "$(basename "$f"): triggers other than workflow_dispatch: ${other}"
   else
     ok "$(basename "$f"): workflow_dispatch only"
   fi
@@ -594,22 +649,24 @@ else bad "a job calls another workflow — its environment secrets would not arr
 callable=$(grep -lE '^[[:space:]]+workflow_call:' "$WF"/*.y*ml 2>/dev/null || true)
 if [ -z "$callable" ]; then ok "no workflow is callable"; else bad "callable workflows: ${callable}"; fi
 
-# ── 12e. a failed gh api call is judged by its exit status ───────────────────
+# ── 12e. a failed gh call is judged by its exit status ───────────────────────
 # On an error, gh prints the response body — the error JSON — to stdout. So
 # `x=$(gh api ... || true)` or `|| echo 0` keeps that error text as if it were
 # the answer: a missing file's error read as its sha, a 404 read as a count.
+# Every gh subcommand, not only gh api: `gh pr list ... || true` reads a
+# failure as an empty list just the same.
 # Continuation lines are joined first, so a call split over lines is caught.
-head_ "gh api results are judged by exit status, never by a fallback in the substitution"
+head_ "gh results are judged by exit status, never by a fallback in the substitution"
 for f in "$WF"/*.y*ml scripts/*.sh scripts/withdraw/*.sh; do
   awk -v F="$f" '
     # Comments are prose, and may quote the pattern — as this rule does.
     buf == "" && /^[[:space:]]*#/ { next }
     { line = $0; if (buf != "") { buf = buf " " line } else { buf = line; start = NR } }
     /\\$/ { sub(/\\$/, "", buf); next }
-    { if (buf ~ /\$\(gh api/ && buf ~ /\|\|[[:space:]]*(true|echo)[^)]*\)/) printf "%s:%d\n", F, start; buf = "" }
+    { if (buf ~ /\$\(gh [a-z]/ && buf ~ /\|\|[[:space:]]*(true|echo)[^)]*\)/) printf "%s:%d\n", F, start; buf = "" }
   ' "$f"
 done > /tmp/_ghfb.txt
-if [ -s /tmp/_ghfb.txt ]; then bad "gh api with an in-substitution fallback:"; sed 's/^/        /' /tmp/_ghfb.txt; else ok "none"; fi
+if [ -s /tmp/_ghfb.txt ]; then bad "gh with an in-substitution fallback:"; sed 's/^/        /' /tmp/_ghfb.txt; else ok "none"; fi
 rm -f /tmp/_ghfb.txt
 
 # ── 12f. every undo job waits for its own approval ───────────────────────────

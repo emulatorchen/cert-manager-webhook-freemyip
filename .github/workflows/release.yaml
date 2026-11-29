@@ -98,9 +98,11 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          latest=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
-                     --limit 100 --json tagName --jq '.[].tagName' \
-                   | { grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' || true; } | sed 's/^v//' | sort -V | tail -1)
+          # Two steps, so a failed list stops the release (set -e) and only an
+          # empty one means "no release yet".
+          tags=$(gh release list --repo "$GITHUB_REPOSITORY" --exclude-drafts --exclude-pre-releases \
+                   --limit 100 --json tagName --jq '.[].tagName')
+          latest=$({ grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' <<< "$tags" || true; } | sed 's/^v//' | sort -V | tail -1)
           if [ -z "$latest" ]; then
             version="0.1.0"
             echo "no published release yet — starting at ${version}"
