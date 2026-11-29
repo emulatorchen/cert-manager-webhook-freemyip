@@ -51,6 +51,92 @@ grep -rh 'uses:' "$WF" 2>/dev/null | while IFS= read -r line; do
 done > /tmp/_pin.txt
 cat /tmp/_pin.txt; grep -q FAIL /tmp/_pin.txt && FAIL=1; rm -f /tmp/_pin.txt
 
+# ── 2b. build helper images pinned by digest ─────────────────────────────────
+#
+# A pinned action can still run an unpinned image. setup-qemu starts
+# tonistiigi/binfmt:latest privileged by default, and that image registers the
+# interpreters every non-native RUN step of a multi-arch build goes through;
+# setup-buildx boots a moby/buildkit image that does the build itself. A
+# replaced image could change what gets built and still be attested, so both
+# must name their image by digest, and nothing else may set QEMU or buildx up.
+#
+# Read line by line, so the rule is defensive about form: comments decide
+# nothing, keys may be quoted, a step ends where the indentation falls back to
+# its dash, only inputs under the step's own with: count, and every buildkit
+# image= in driver-opts must be pinned, not just one of them.
+head_ "Build helper images pinned by digest"
+for f in "$WF"/*.y*ml; do
+  awk -v F="$(basename "$f")" '
+    function ind(s) { match(s, /^ */); return RLENGTH }
+    function pinned(s) { return match(s, /@sha256:[0-9a-f]+/) && RLENGTH == 72 }
+    function report(good, what, okmsg, badmsg) {
+      printf "  %s  %s:%d %s %s\n", (good ? "ok  " : "FAIL"), F, start, what, (good ? okmsg : badmsg)
+    }
+    function close_step() {
+      if (kind == "qemu")
+        report(img_ok && !img_bad, "setup-qemu", "image pinned",
+               "without a digest-pinned image: (tonistiigi/binfmt:<tag>@sha256:...)")
+      else if (kind == "buildx")
+        report(img_ok && !img_bad, "setup-buildx", "buildkit pinned",
+               "without a digest-pinned buildkit image (driver-opts: image=moby/buildkit:<tag>@sha256:...)")
+      kind = ""; img_ok = 0; img_bad = 0; with_ind = -1; dopts_ind = -1
+    }
+    # One input value: image (qemu) or every image= in driver-opts (buildx).
+    function check_value(key, v,    rest) {
+      if (kind == "qemu" && key == "image") { if (pinned(v)) img_ok = 1; else img_bad = 1 }
+      if (kind == "buildx" && key == "driver-opts") {
+        rest = v
+        # Keep the match position: pinned() calls match() itself and would
+        # reset RSTART/RLENGTH, and this loop would never move forward.
+        while (match(rest, /image=[^ ,]+/)) {
+          s = RSTART; l = RLENGTH
+          if (pinned(substr(rest, s, l))) img_ok = 1; else img_bad = 1
+          rest = substr(rest, s + l)
+        }
+      }
+    }
+    BEGIN { with_ind = -1; dopts_ind = -1; last_dash = -1 }
+    {
+      line = $0
+      if (line ~ /^ *#/ || line ~ /^ *$/) next
+      sub(/[ ]+#.*$/, "", line); gsub(/["\047]/, "", line)
+      i = ind(line)
+      if (kind != "" && i <= step_ind) close_step()
+      if (line ~ /^ *- /) last_dash = i
+      if (match(line, /uses: *[^ ,}]+/)) {
+        u = substr(line, RSTART, RLENGTH); sub(/uses: */, "", u); a = tolower(u); sub(/@.*/, "", a)
+        if (a == "docker/setup-qemu-action" || a == "docker/setup-buildx-action") {
+          kind = (a ~ /qemu/) ? "qemu" : "buildx"; start = NR
+          step_ind = (line ~ /^ *- /) ? i : last_dash
+          # A flow-style with: { ... } on the same line.
+          if (match(line, /with: *\{.*\}/)) {
+            w = substr(line, RSTART, RLENGTH)
+            if (match(w, /image: *[^,}]+/)) check_value("image", substr(w, RSTART + 6, RLENGTH - 6))
+            if (match(w, /driver-opts: *[^,}]+/)) check_value("driver-opts", substr(w, RSTART + 12, RLENGTH - 12))
+          }
+        } else if (a ~ /qemu|buildx/) {
+          printf "  FAIL  %s:%d %s sets up QEMU or buildx itself; use the pinned docker/setup-* steps\n", F, NR, u
+        }
+        next
+      }
+      if (kind == "") next
+      if (with_ind >= 0 && i <= with_ind) { with_ind = -1; dopts_ind = -1 }
+      if (dopts_ind >= 0 && i <= dopts_ind) dopts_ind = -1
+      if (line ~ /^ *with: *$/) { with_ind = i; next }
+      if (with_ind < 0) next
+      if (dopts_ind >= 0) { check_value("driver-opts", line); next }
+      if (match(line, /^ *[A-Za-z_-]+ *:/)) {
+        key = substr(line, RSTART, RLENGTH); gsub(/[ :]/, "", key)
+        v = line; sub(/^ *[A-Za-z_-]+ *: */, "", v)
+        if (key == "driver-opts" && v ~ /^[|>]/) { dopts_ind = i; next }
+        check_value(key, v)
+      }
+    }
+    END { if (kind != "") close_step() }
+  ' "$f"
+done > /tmp/_img.txt
+cat /tmp/_img.txt; grep -q FAIL /tmp/_img.txt && FAIL=1; rm -f /tmp/_img.txt
+
 # ── 3. no workflow-level write permission (must be job-scoped) ───────────────
 head_ "Rule 4 — write permissions are job-scoped"
 for f in "$WF"/*.y*ml; do
