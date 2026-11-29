@@ -29,10 +29,10 @@ VERSION="${3:?}"
 : "${GH_TOKEN:?GH_TOKEN with admin on the package is required}"
 
 for v in "$OWNER" "$VERSION"; do
-  printf '%s' "$v" | grep -qE '^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$' \
+  grep -qE '^[0-9A-Za-z][0-9A-Za-z._-]{0,63}$' <<< "$v" \
     || { echo "ghcr_delete_version.sh: '$v' is not a plain name" >&2; exit 1; }
 done
-printf '%s' "$PKG" | grep -qE '^[0-9A-Za-z][0-9A-Za-z._%-]{0,127}$' \
+grep -qE '^[0-9A-Za-z][0-9A-Za-z._%-]{0,127}$' <<< "$PKG" \
   || { echo "ghcr_delete_version.sh: '$PKG' is not a plain package name" >&2; exit 1; }
 
 api="users/${OWNER}/packages/container/${PKG}/versions"
@@ -46,7 +46,7 @@ fi
 all=$(printf '%s' "$all" | jq -s 'add // []')
 
 index=$(printf '%s' "$all" | jq -r --arg v "$VERSION" \
-  '.[] | select(.metadata.container.tags | index($v)) | "\(.id) \(.name)"' | head -1)
+  '.[] | select(.metadata.container.tags | index($v)) | "\(.id) \(.name)"' | awk 'NR == 1')
 if [ -z "$index" ]; then
   echo "${PKG}: ${VERSION} not present"
   exit 0
@@ -72,7 +72,7 @@ failed=0
 del "$index_id" "${VERSION} (index ${index_digest})" || failed=1
 
 for d in $children; do
-  id=$(printf '%s' "$all" | jq -r --arg d "$d" '.[] | select(.name == $d) | .id' | head -1)
+  id=$(printf '%s' "$all" | jq -r --arg d "$d" '.[] | select(.name == $d) | .id' | awk 'NR == 1')
   if [ -n "$id" ]; then
     del "$id" "child ${d}" || failed=1
   fi
@@ -82,7 +82,7 @@ done
 # sha256-<hex of the subject digest>.
 referrer_tag="sha256-${index_digest#sha256:}"
 rid=$(printf '%s' "$all" | jq -r --arg t "$referrer_tag" \
-  '.[] | select(.metadata.container.tags | index($t)) | .id' | head -1)
+  '.[] | select(.metadata.container.tags | index($t)) | .id' | awk 'NR == 1')
 if [ -n "$rid" ]; then
   del "$rid" "provenance referrer ${referrer_tag}" || failed=1
 fi

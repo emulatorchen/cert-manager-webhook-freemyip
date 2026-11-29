@@ -33,7 +33,7 @@ if [ "$(printf '%s' "$settings" | jq -r '.enabled // false')" = "true" ]; then
   # patterns that ERE reads the same way.
   while IFS= read -r rule; do
     [ -n "$rule" ] || continue
-    if printf '%s' "$VERSION" | grep -qE -- "$rule"; then
+    if grep -qE -- "$rule" <<< "$VERSION"; then
       warn "${HUB_REPO}:${VERSION} is immutable (rule ${rule}) and nobody can remove it. Everything else was withdrawn; this tag and its attestation records stay."
       summary "### \`${HUB_REPO}:${VERSION}\` stays" "" \
         "The tag-immutability rule \`${rule}\` stops deletion as well as overwrite." \

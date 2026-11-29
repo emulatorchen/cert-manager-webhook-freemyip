@@ -115,7 +115,7 @@ jobs:
             echo "last published release ${latest}, ${BUMP} bump -> ${version}"
           fi
           # Exactly X.Y.Z: it is also what Docker Hub's immutability rule matches.
-          printf '%s' "$version" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' \
+          grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$' <<< "$version" \
             || { echo "::error::'${version}' is not X.Y.Z"; exit 1; }
           if git ls-remote --exit-code --tags origin "refs/tags/v${version}" >/dev/null 2>&1; then
             echo "tag v${version} already exists — bump the version, or delete the tag to re-release"
@@ -139,8 +139,20 @@ jobs:
           # Read from the gh-pages branch, not the Pages site: the site lags the
           # branch by a build and a CDN cache, so a withdrawal completed minutes
           # ago would still look live there and block a legitimate retry.
-          if gh api "repos/${GITHUB_REPOSITORY}/contents/index.yaml?ref=gh-pages" --jq '.content' 2>/dev/null \
-             | base64 -d | grep -qE "^[[:space:]]+version: ${version}\$"; then
+          #
+          # Read whole before matching: grep -q at the end of a pipe exits on
+          # the first match, the writer then dies of SIGPIPE, and pipefail turns
+          # the match into a miss. And an unreadable index stops the release
+          # instead of passing for an empty one; only a missing file is empty.
+          if out=$(gh api "repos/${GITHUB_REPOSITORY}/contents/index.yaml?ref=gh-pages" --jq '.content' 2>/dev/null); then
+            idx=$(base64 -d <<< "$out")
+          elif grep -q '"status":"404"' <<< "$out"; then
+            idx=""
+          else
+            echo "::error::cannot read index.yaml on gh-pages"
+            exit 1
+          fi
+          if grep -qE "^[[:space:]]+version: ${version}\$" <<< "$idx"; then
             echo "::error::the chart repository already advertises ${version}, left by an earlier attempt that was not rolled back. Run 'Withdraw a release' for ${version}, then release again."
             exit 1
           fi
@@ -237,7 +249,7 @@ jobs:
         env:
           NO_COLOR: "1"
         run: |
-          zizmor --format plain --no-online-audits .github/workflows/ 2>&1 \
+          zizmor --format plain --no-online-audits .github/workflows/*.y*ml 2>&1 \
             | sed 's/\x1b\[[0-9;]*m//g' > /tmp/zizmor.txt || true
           actionlint -no-color .github/workflows/*.y*ml 2>&1 \
             | sed 's/\x1b\[[0-9;]*m//g' > /tmp/actionlint.txt || true
@@ -939,7 +951,7 @@ jobs:
           VERSION: ${{ needs.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          printf '%s' "$DIGEST" | grep -qE '^sha256:[0-9a-f]{64}$' \
+          grep -qE '^sha256:[0-9a-f]{64}$' <<< "$DIGEST" \
             || { echo "::error::'${DIGEST}' is not a sha256 digest"; exit 1; }
           # One line, in place. yq would re-serialise the whole file — dropping
           # blank lines and re-indenting comments — so `helm show values` would
@@ -1077,7 +1089,7 @@ jobs:
             exit 1
           fi
 
-          printf '%s' "$DIGEST" | grep -qE '^sha256:[0-9a-f]{64}$' \
+          grep -qE '^sha256:[0-9a-f]{64}$' <<< "$DIGEST" \
             || { echo "::error::'${DIGEST}' is not a sha256 digest"; exit 1; }
           # One line, in place. yq would re-serialise the whole file — dropping
           # blank lines and re-indenting comments — so `helm show values` would
@@ -1442,9 +1454,9 @@ jobs:
             # v* only. chart-releaser tags cert-manager-webhook-freemyip-<version>
             # minutes earlier in this run; taken as "previous", it would leave
             # the generated notes covering an empty range. On a first release
-            # there is no other v* tag; under bash -e the empty grep would end
-            # the step.
-            prev=$(git tag --sort=-creatordate --list 'v*' | { grep -vxF "$TAG" || true; } | head -1)
+            # there is no other v* tag, and awk prints nothing. awk reads the
+            # whole list: head would stop early and fail the pipe on SIGPIPE.
+            prev=$(git tag --sort=-creatordate --list 'v*' | awk -v t="$TAG" '$0 != t && !f { print; f = 1 }')
             args=(-f tag_name="$TAG")
             if [ -n "$prev" ]; then args+=(-f previous_tag_name="$prev"); fi
             generated=$(gh api "repos/${REPO}/releases/generate-notes" "${args[@]}" --jq '.body') \
@@ -1698,7 +1710,7 @@ jobs:
               .Results[]?.Vulnerabilities[]? |
               select(.VulnerabilityID == $cve) |
               "\(.Severity)\t\(.PkgName)\t\(.FixedVersion // "unknown")"
-            ' trivy-released.json | head -1)
+            ' trivy-released.json | awk 'NR == 1')
             [ -z "$row" ] && continue
             severity=$(printf '%s' "$row" | cut -f1)
             pkg=$(printf '%s' "$row" | cut -f2)
@@ -1708,7 +1720,7 @@ jobs:
             [ "$fixed" = "unknown" ] && labels="${labels},no-fix-available"
 
             existing=$(printf '%s' "$open_issues" | jq -r --arg cve "$cve" \
-              '.[] | select(.title | contains($cve)) | .number' | head -1)
+              '.[] | select(.title | contains($cve)) | .number' | awk 'NR == 1')
 
             if [ -n "$existing" ]; then
               gh issue comment "$existing" --repo "$REPO" \

@@ -41,8 +41,8 @@ grep -rh 'uses:' "$WF" 2>/dev/null | while IFS= read -r line; do
   ref=$(printf '%s' "$line" | sed 's/.*uses:[[:space:]]*//; s/[[:space:]]*#.*//')
   case "$ref" in ./*|docker://*|'') continue ;; esac
   sha=${ref##*@}
-  if printf '%s' "$sha" | grep -qE '^[0-9a-f]{40}$'; then
-    printf '%s' "$line" | grep -q '#' \
+  if grep -qE '^[0-9a-f]{40}$' <<< "$sha"; then
+    grep -q '#' <<< "$line" \
       && printf '  ok    %s\n' "$ref" \
       || printf '  FAIL  %s pinned but has no version comment\n' "$ref"
   else
@@ -152,7 +152,7 @@ done
 # ── 4. no publish credentials in pull_request-triggered workflows ────────────
 head_ "Rule 2 — no publish credentials in PR-triggered workflows"
 for f in "$WF"/*.y*ml; do
-  awk '/^on:/{o=1;next} /^[^[:space:]]/{o=0} o' "$f" | grep -q 'pull_request' || continue
+  grep -q 'pull_request' <<< "$(awk '/^on:/{o=1;next} /^[^[:space:]]/{o=0} o' "$f")" || continue
   # Needles are written with an explicit space class before the colon so this
   # line does not itself look like a leaked credential to the outbound guard.
   hits=$(grep -nE 'password[[:space:]]*:|NODE_AUTH[_]TOKEN|PYPI_API[_]TOKEN|OSSRH[_]PASSWORD|push:[[:space:]]*true' "$f")
@@ -221,7 +221,7 @@ if [ -d docs/pages ]; then
     # An inline <script> is allowed only for ld+json. -F, not a regex: `\+` in a
     # basic regular expression means "one or more d", not a literal plus, which
     # made this flag the very page it was written to allow.
-    if grep -qiE '<script' "$f" && grep -iE '<script' "$f" | grep -qvF 'application/ld+json'; then
+    if grep -qiE '<script' "$f" && grep -qvF 'application/ld+json' <<< "$(grep -iE '<script' "$f")"; then
       bad="${bad} inline-script"
     fi
     if [ -z "$bad" ]; then ok "$(basename "$f"): inert"; else bad "$(basename "$f"):${bad}"; fi
@@ -360,8 +360,8 @@ head_ "Rule 3 — release runs only on workflow_dispatch"
 for f in "$WF"/release.y*ml; do
   [ -e "$f" ] || continue
   trig=$(awk '/^on:/{o=1;next} /^[^[:space:]]/{o=0} o' "$f")
-  printf '%s' "$trig" | grep -q 'workflow_dispatch' || bad "$(basename "$f"): no workflow_dispatch trigger"
-  if printf '%s' "$trig" | grep -qE '^[[:space:]]*(push|pull_request|schedule):'; then
+  grep -q 'workflow_dispatch' <<< "$trig" || bad "$(basename "$f"): no workflow_dispatch trigger"
+  if grep -qE '^[[:space:]]*(push|pull_request|schedule):' <<< "$trig"; then
     bad "$(basename "$f"): has an automatic trigger — publishing must be human-initiated"
     printf '%s\n' "$trig" | grep -E '^[[:space:]]*(push|pull_request|schedule):' | sed 's/^/        /'
   else
@@ -711,7 +711,16 @@ fi
 # softer setting reports everything and just does not fail the build.
 head_ "zizmor (blocking at ${BLOCK_SEVERITY:-CRITICAL})"
 if command -v zizmor >/dev/null 2>&1; then
-  zizmor --format plain --no-online-audits "$WF" > /tmp/_zz.txt 2>&1
+  # Files, not the directory: given a directory zizmor skips whatever a
+  # .gitignore lists, and --strict-collection fails on a file it cannot parse
+  # instead of skipping it with a warning.
+  zizmor --format plain --no-online-audits --strict-collection "$WF"/*.y*ml > /tmp/_zz.txt 2>&1
+  zz_rc=$?
+  # 0 is clean and 10-14 are findings by severity; anything else means zizmor
+  # did not finish, and an audit that did not run must not read as a pass.
+  if [ "$zz_rc" -ne 0 ] && { [ "$zz_rc" -lt 10 ] || [ "$zz_rc" -gt 14 ]; }; then
+    bad "zizmor did not complete (exit ${zz_rc}):"; sed -n '1,20s/^/        /p' /tmp/_zz.txt
+  fi
 
   if grep -qE '^error\[' /tmp/_zz.txt; then
     bad "error-level findings:"; grep -E '^error\[' /tmp/_zz.txt | sed 's/^/        /'

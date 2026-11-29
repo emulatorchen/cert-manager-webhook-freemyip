@@ -154,9 +154,9 @@ jobs:
           old_ids=$(printf '%s' "$open_issues" | jq -r '.[].title' | { grep -oE "$id_re" || true; } | sort -u)
           while read -r old; do
             [ -n "$old" ] || continue
-            if printf '%s\n' "$cves" | grep -qxF "$old"; then continue; fi
+            if grep -qxF "$old" <<< "$cves"; then continue; fi
             num=$(printf '%s' "$open_issues" | jq -r --arg c "$old" \
-              '.[] | select(.title | contains($c)) | .number' | head -1)
+              '.[] | select(.title | contains($c)) | .number' | awk 'NR == 1')
             if [ -z "$num" ]; then continue; fi
             if gh issue close "$num" --repo "$REPO" \
                  --comment "No longer detected in the scheduled scan (${today}) — closing." >/dev/null; then
@@ -177,7 +177,7 @@ jobs:
               .Results[]?.Vulnerabilities[]? |
               select(.VulnerabilityID == $cve) |
               "\(.Severity)\t\(.PkgName)\t\(.FixedVersion // "unknown")"
-            ' trivy.json | head -1)
+            ' trivy.json | awk 'NR == 1')
             [ -n "$row" ] || continue
             severity=$(printf '%s' "$row" | cut -f1)
             pkg=$(printf '%s' "$row" | cut -f2)
@@ -188,7 +188,7 @@ jobs:
             if [ "$fixed" = "unknown" ]; then labels="${labels},no-fix-available"; fi
 
             existing=$(printf '%s' "$open_issues" | jq -r --arg c "$cve" \
-              '.[] | select(.title | contains($c)) | .number' | head -1)
+              '.[] | select(.title | contains($c)) | .number' | awk 'NR == 1')
 
             if [ -n "$existing" ]; then
               if gh issue comment "$existing" --repo "$REPO" \
@@ -300,7 +300,7 @@ jobs:
           cve_map=""
           while IFS=$'\t' read -r cve pkg fixed; do
             [ -z "$cve" ] && continue
-            printf '%s\n' "$covered" | grep -qx "$cve" && continue
+            grep -qx "$cve" <<< "$covered" && continue
             fixes="${fixes} ${pkg}=${fixed}"
             cve_map="${cve_map} ${cve}:${pkg}=${fixed}"
           done < <(jq -r '
@@ -319,7 +319,7 @@ jobs:
             exit 0
           fi
 
-          base=$(grep '^FROM alpine' Dockerfile | head -1 | awk '{print $2}')
+          base=$(awk '/^FROM alpine/ && !f { print $2; f = 1 }' Dockerfile)
           verified=""
           net_fault=false
           net_re="Could not connect|connection timed out|Unable to connect|Temporary failure resolving|TLS handshake timeout|i/o timeout"
@@ -334,7 +334,7 @@ jobs:
             rm -rf "$dir"
             if [ "$rc" -eq 0 ]; then
               verified="${verified} ${pin}"
-            elif printf '%s' "$log" | grep -qE "$net_re"; then
+            elif grep -qE "$net_re" <<< "$log"; then
               # Verification was inconclusive. Rewriting the block from a partial
               # list would silently delete a pin that is still needed, so stop.
               echo "::error::alpine mirror unreachable while verifying ${pin}"
@@ -342,7 +342,7 @@ jobs:
             else
               echo "::warning::${pin} does not build on ${platforms} — skipping that pin"
               name=${pin%%=*}
-              num=$(printf '%s' "$cve_map" | tr ' ' '\n' | grep ":${name}=" | cut -d: -f1 | head -1)
+              num=$(printf '%s' "$cve_map" | tr ' ' '\n' | grep ":${name}=" | cut -d: -f1 | awk 'NR == 1')
               if [ -n "$num" ]; then
                 issue=$(gh issue list --repo "$REPO" --label security --state open \
                   --search "$num" --json number --jq '.[0].number' 2>/dev/null || true)

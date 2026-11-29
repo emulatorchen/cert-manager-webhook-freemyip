@@ -25,7 +25,7 @@ SHORT="cert-manager DNS-01 webhook solver for freemyip.com — Let's Encrypt wil
 : "${HUB_USER:?HUB_USER is not set}"
 : "${HUB_PW:?HUB_PW is not set}"
 
-printf '%s' "$REPO" | grep -qE '^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$' \
+grep -qE '^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$' <<< "$REPO" \
   || { echo "dockerhub_page.sh: '$REPO' is not owner/name" >&2; exit 1; }
 [ -s "$README" ] || { echo "dockerhub_page.sh: $README is missing or empty" >&2; exit 1; }
 n=$(wc -c < "$README" | tr -d ' ')
