@@ -87,13 +87,40 @@ jobs:
           sarif_file: trivy.sarif
           category: trivy-scheduled
 
-      # The JSON is what triage and auto-fix consume, so it has to outlive the job.
-      - name: Keep the JSON for the jobs below
+      # The image lists the OS packages the webhook uses (runtime_packages.sh at
+      # build time); triage and the auto-fix act only on CVEs in those.
+      - name: List the packages the webhook uses
+        run: |
+          set -euo pipefail
+          docker run --rm --user 0 --entrypoint cat scan-target:scheduled \
+            /usr/local/share/cert-manager-webhook-freemyip/runtime-packages > runtime-packages.txt
+          [ -s runtime-packages.txt ] || { echo "::error::the image lists no packages the webhook uses"; exit 1; }
+          echo "used by the webhook: $(tr '\n' ' ' < runtime-packages.txt)"
+
+      # Trivy reports every vulnerable Go module compiled in; govulncheck says
+      # which of them the webhook's code actually calls into. Only those count.
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+      - name: Find the vulnerable functions the code calls
+        run: |
+          set -euo pipefail
+          # Kept only once govulncheck finishes: a report cut off part-way would
+          # read as "nothing is called".
+          go run golang.org/x/vuln/cmd/govulncheck@v1.8.0 -format json ./... > govulncheck.part
+          mv govulncheck.part govulncheck.json
+          echo "govulncheck: $(jq -s '[.[] | select(.finding) | .finding | select((.trace // [])[0].function != null) | .osv] | unique | length' govulncheck.json) vulnerabilities reached"
+
+      # What triage and auto-fix consume, so it has to outlive the job.
+      - name: Keep the reports for the jobs below
         if: always()
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: trivy-json
-          path: trivy.json
+          path: |
+            trivy.json
+            runtime-packages.txt
+            govulncheck.json
           retention-days: 7
           if-no-files-found: error
 
@@ -113,6 +140,10 @@ jobs:
       - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
         with:
           egress-policy: audit
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
 
       - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
@@ -136,11 +167,13 @@ jobs:
           today=$(date +%Y-%m-%d)
           id_re='(CVE|GHSA|GO)-[0-9A-Za-z-]+'
 
-          [ -s trivy.json ] || { echo "::error::trivy.json is missing from the scan artifact"; exit 1; }
-          cves=$(jq -r '.Results[]?.Vulnerabilities[]? |
-            select(.Severity == "CRITICAL" or .Severity == "HIGH") |
-            .VulnerabilityID' trivy.json | sort -u) \
-            || { echo "::error::cannot read trivy.json"; exit 1; }
+          # Only the findings this project acts on get an issue: CVEs in OS
+          # packages the webhook uses, and Go vulnerabilities its code calls into.
+          # The rest are present in the image but unreachable through the webhook.
+          scripts/reachable_cves.sh trivy.json runtime-packages.txt govulncheck.json --all > all.tsv \
+            || { echo "::error::cannot read the scan reports"; exit 1; }
+          cves=$(awk -F'\t' '$5 != "unused" { print $1 }' all.tsv | sort -u)
+          detected=$(cut -f1 all.tsv | sort -u)
 
           # Fatal: read as "no open issues", a failed listing would open a
           # duplicate of every one of them.
@@ -155,11 +188,15 @@ jobs:
           while read -r old; do
             [ -n "$old" ] || continue
             if grep -qxF "$old" <<< "$cves"; then continue; fi
-            num=$(printf '%s' "$open_issues" | jq -r --arg c "$old" \
-              '.[] | select(.title | contains($c)) | .number' | awk 'NR == 1')
+            num=$(jq -r --arg c "$old" \
+              '.[] | select(.title | contains($c)) | .number' <<< "$open_issues" | awk 'NR == 1')
             if [ -z "$num" ]; then continue; fi
-            if gh issue close "$num" --repo "$REPO" \
-                 --comment "No longer detected in the scheduled scan (${today}) — closing." >/dev/null; then
+            if grep -qxF "$old" <<< "$detected"; then
+              why="Not reachable: ${old} is still in the image, but in an OS package the webhook does not use or in Go code it never calls (${today}) — closing."
+            else
+              why="No longer detected in the scheduled scan (${today}) — closing."
+            fi
+            if gh issue close "$num" --repo "$REPO" --comment "$why" >/dev/null; then
               echo "#${num} ${old}: closed"
             else
               echo "::error::could not close #${num}"; failed=1
@@ -173,22 +210,25 @@ jobs:
 
           while read -r cve; do
             [ -n "$cve" ] || continue
-            row=$(jq -r --arg cve "$cve" '
-              .Results[]?.Vulnerabilities[]? |
-              select(.VulnerabilityID == $cve) |
-              "\(.Severity)\t\(.PkgName)\t\(.FixedVersion // "unknown")"
-            ' trivy.json | awk 'NR == 1')
+            row=$(awk -F'\t' -v c="$cve" '$1 == c && $5 != "unused"' all.tsv | awk 'NR == 1')
             [ -n "$row" ] || continue
-            severity=$(printf '%s' "$row" | cut -f1)
-            pkg=$(printf '%s' "$row" | cut -f2)
-            fixed=$(printf '%s' "$row" | cut -f3)
-            [ -n "$fixed" ] || fixed="unknown"
+            severity=$(cut -f2 <<< "$row")
+            pkg=$(cut -f3 <<< "$row")
+            fixed=$(cut -f4 <<< "$row")
+            kind=$(cut -f5 <<< "$row")
+            [ "$fixed" != "-" ] || fixed="unknown"
+            case "$kind" in
+              os)        how="An OS package the webhook uses, so the weekly auto-fix pins the fixed version once there is one." ;;
+              go)        how="The webhook calls the vulnerable code: the weekly scan opens a pull request bumping the module once a fixed version exists." ;;
+              toolchain) how="The Go standard library, called by the webhook: fixed by building with a newer Go." ;;
+              *)         how="A module whose version cert-manager dictates: only a cert-manager release fixes it, so no pull request is opened." ;;
+            esac
 
-            labels="security,severity:$(printf '%s' "$severity" | tr '[:upper:]' '[:lower:]')"
+            labels="security,severity:$(tr '[:upper:]' '[:lower:]' <<< "$severity")"
             if [ "$fixed" = "unknown" ]; then labels="${labels},no-fix-available"; fi
 
-            existing=$(printf '%s' "$open_issues" | jq -r --arg c "$cve" \
-              '.[] | select(.title | contains($c)) | .number' | awk 'NR == 1')
+            existing=$(jq -r --arg c "$cve" \
+              '.[] | select(.title | contains($c)) | .number' <<< "$open_issues" | awk 'NR == 1')
 
             if [ -n "$existing" ]; then
               if gh issue comment "$existing" --repo "$REPO" \
@@ -198,8 +238,8 @@ jobs:
                 echo "::error::could not comment on #${existing} for ${cve}"; failed=1
               fi
             else
-              body=$(printf '**CVE:** %s\n**Severity:** %s\n**Package:** `%s`\n**Fixed in:** `%s`\n**First detected:** %s\n\nTo accept this deliberately, add it to `.trivyignore` with a reason:\n\n```\n%s  # reason accepted\n```\n' \
-                "$cve" "$severity" "$pkg" "$fixed" "$today" "$cve")
+              body=$(printf '**CVE:** %s\n**Severity:** %s\n**Package:** `%s`\n**Fixed in:** `%s`\n**First detected:** %s\n**How it gets fixed:** %s\n\nTo accept this deliberately, add it to `.trivyignore` with a reason:\n\n```\n%s  # reason accepted\n```\n' \
+                "$cve" "$severity" "$pkg" "$fixed" "$today" "$how" "$cve")
               if gh issue create --repo "$REPO" \
                    --title "[SECURITY] ${cve}: ${pkg} (${severity})" \
                    --body "$body" --label "$labels" >/dev/null; then
@@ -211,9 +251,10 @@ jobs:
           done <<< "$cves"
           exit "$failed"
 
-  # Dependabot handles Go modules. Nothing handles the base image's OS packages,
-  # which is the gap this closes: a single alpine base can still carry CVEs, and
-  # waiting for alpine to ship a new tag is not always an option.
+  # go_fix below handles the Go modules the code calls into. This handles the OS
+  # packages the webhook relies on. A single alpine base can still carry CVEs, and
+  # waiting for alpine to ship a new tag is not always an option. A CVE in an OS
+  # package nothing in the image uses gets no pin, since a pin there fixes nothing.
   #
   # Every candidate pin is test-built on both published architectures before it
   # is proposed, because a package version that exists on amd64 and not on arm64
@@ -308,12 +349,16 @@ jobs:
           pkg_re='^[a-z0-9][a-z0-9._+-]*$'
           ver_re='^[0-9A-Za-z][0-9A-Za-z._+~-]*$'
 
-          # Fixable OS-package findings only. Go module CVEs belong to Dependabot,
-          # and a CVE with no fixed version cannot be pinned to anything.
+          # Fixable findings in OS packages the webhook uses, and nothing else: a
+          # pin for a package nothing uses fixes nothing. Go modules are the go_fix
+          # job's, and a CVE with no fixed version cannot be pinned to anything.
+          scripts/reachable_cves.sh trivy.json runtime-packages.txt govulncheck.json > act.tsv \
+            || { echo "::error::cannot read the scan reports"; exit 1; }
           fixes=""
           cve_map=""
-          while IFS=$'\t' read -r cve pkg fixed; do
+          while IFS=$'\t' read -r cve _ pkg fixed kind; do
             [ -z "$cve" ] && continue
+            [ "$kind" = os ] && [ "$fixed" != "-" ] || continue
             if ! [[ $cve =~ $cve_re && $pkg =~ $pkg_re && $fixed =~ $ver_re ]]; then
               echo "::warning::a finding with an unexpected id, package name or version was left out"
               continue
@@ -321,19 +366,12 @@ jobs:
             grep -qx "$cve" <<< "$covered" && continue
             fixes="${fixes} ${pkg}=${fixed}"
             cve_map="${cve_map} ${cve}:${pkg}=${fixed}"
-          done < <(jq -r '
-            .Results[]? | select(.Class == "os-pkgs") | .Vulnerabilities[]? |
-            select(
-              (.Severity == "CRITICAL" or .Severity == "HIGH") and
-              ((.FixedVersion // "") != "") and .FixedVersion != "unknown"
-            ) | "\(.VulnerabilityID)\t\(.PkgName)\t\(.FixedVersion)"
-          ' trivy.json | sort -u)
+          done < act.tsv
 
-          has_block=false
-          grep -q 'CVE security pins' Dockerfile && has_block=true
-
-          if [ -z "$fixes" ] && [ "$has_block" = false ]; then
-            echo "nothing fixable and no stale pin block — no pull request"
+          # A pull request fixes something or is not opened: removing a pin the
+          # base image no longer needs waits for the next one that adds a pin.
+          if [ -z "$fixes" ]; then
+            echo "nothing fixable in an OS package the webhook uses — no pull request"
             exit 0
           fi
 
@@ -379,6 +417,11 @@ jobs:
           if [ "$net_fault" = true ]; then
             echo "aborting without a pull request so existing pins are preserved"
             exit 1
+          fi
+          if [ -z "$verified" ]; then
+            echo "no pin installs on ${platforms} — no pull request"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
           # Rebuild the auto-managed block. An empty verified list removes it,
@@ -442,3 +485,130 @@ jobs:
           commit-message: "fix: pin OS packages for CVEs from the scheduled scan (${{ steps.fix.outputs.today }})"
           labels: security
           add-paths: Dockerfile
+
+  # A Go module the webhook's code really calls into (govulncheck finds the call
+  # path) gets a bump pull request once a fixed version exists, at any severity:
+  # the call path is what makes the bump a fix. A module the code never calls into
+  # gets none, and neither do the modules cert-manager dictates (k8s.io/*,
+  # controller-runtime) or the standard library. Issues stay at CRITICAL/HIGH
+  # (triage). Dependabot's security updates would open a pull request for every
+  # vulnerable module, called or not, so they are meant to be off for this repo.
+  go_fix:
+    name: "Open a PR bumping Go modules the code calls into"
+    needs: [scan, triage]
+    if: always() && needs.triage.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    # The same environment as auto_fix: the token only reaches the default branch.
+    environment: cve-autofix
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+
+      - name: Check the token
+        id: token
+        env:
+          TOKEN: ${{ secrets.CVE_AUTOFIX_TOKEN }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "::warning::CVE_AUTOFIX_TOKEN is not set — no Go module pull request will be opened. Findings are still tracked as issues."
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        if: steps.token.outputs.skip != 'true'
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: steps.token.outputs.skip != 'true'
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        if: steps.token.outputs.skip != 'true'
+        with:
+          name: trivy-json
+
+      - name: Bump the called modules that have a fix
+        id: bump
+        if: steps.token.outputs.skip != 'true'
+        run: |
+          set -euo pipefail
+          today=$(date +%Y-%m-%d)
+          echo "today=${today}" >> "$GITHUB_OUTPUT"
+
+          jq -s -e 'map(select(.config)) | length > 0' govulncheck.json > /dev/null \
+            || { echo "::error::govulncheck.json is not govulncheck output"; exit 1; }
+          # <module> <fixed version> <GO id> <aliases> for every vulnerability the
+          # code calls into that has a fixed version, from govulncheck, which knows
+          # the module path and the version in the v-prefixed form go get takes.
+          jq -s -r '
+            ([.[] | select(.osv) | .osv | {key: .id, value: ((.aliases // []) | join(","))}] | from_entries) as $alias
+            | .[] | select(.finding) | .finding
+            | select((.trace // [])[0].function != null and (.fixed_version // "") != "")
+            | "\(.trace[0].module) \(.fixed_version) \(.osv) \($alias[.osv] // "")"
+          ' govulncheck.json | sort -u > called.txt
+          # The modules cert-manager dictates and the standard library are not ours to bump.
+          awk '$1 != "stdlib" && $1 != "toolchain" && $1 !~ /^k8s\.io\// && $1 != "sigs.k8s.io/controller-runtime"' \
+            called.txt > ours.txt
+          if [ ! -s ours.txt ]; then
+            echo "no vulnerability in a Go module the code calls into has a fix we can take — no pull request"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # One version per module: the highest fixed version any of its findings names.
+          sort -k1,1 -k2,2V ours.txt | awk '{ v[$1] = $2 } END { for (m in v) print m, v[m] }' | sort > bumps.txt
+          awk '{ print $3 ($4 != "" ? " (" $4 ")" : "") " in " $1 }' ours.txt | sort -u > ids.txt
+
+          bumped=""
+          while read -r module version; do
+            [ -n "$module" ] || continue
+            if go get "${module}@${version}"; then
+              bumped="${bumped} ${module}@${version}"
+            else
+              echo "::warning::go get ${module}@${version} failed — skipping that module"
+            fi
+          done < bumps.txt
+          if [ -z "$bumped" ]; then
+            echo "no module could be bumped — no pull request"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          go mod tidy
+          go build ./...
+
+          if git diff --quiet -- go.mod go.sum; then
+            echo "go.mod already has these versions — no pull request"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "Automated fix for Go module vulnerabilities the webhook's code calls into, found by the scheduled scan (${today})."
+            echo ""
+            echo "**Bumped:**"
+            tr ' ' '\n' <<< "$bumped" | grep -v '^$' | sed 's/^/- `/; s/$/`/'
+            echo ""
+            echo "**Vulnerabilities (govulncheck finds a call path to each):**"
+            sed 's/^/- /' ids.txt
+          } > /tmp/go-pr.md
+
+      - name: Open or update the Go module pull request
+        if: steps.token.outputs.skip != 'true' && steps.bump.outputs.changed == 'true'
+        uses: peter-evans/create-pull-request@c0f553fe549906ede9cf27b5156039d195d2ece0 # v8.1.0
+        with:
+          token: ${{ secrets.CVE_AUTOFIX_TOKEN }}
+          base: ${{ github.event.repository.default_branch }}
+          branch: fix/cve-go-modules
+          delete-branch: true
+          title: "fix: bump Go modules the webhook calls into for CVEs (${{ steps.bump.outputs.today }})"
+          body-path: /tmp/go-pr.md
+          commit-message: "fix: bump Go modules the webhook calls into for CVEs (${{ steps.bump.outputs.today }})"
+          labels: security
+          add-paths: |
+            go.mod
+            go.sum
