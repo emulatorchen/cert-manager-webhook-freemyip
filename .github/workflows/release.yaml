@@ -207,7 +207,7 @@ jobs:
     # the report read "Security preflight summary summary".
     name: "Security preflight"
     needs: resolve
-    if: always() && needs.resolve.result == 'success'
+    if: ${{ !cancelled() && needs.resolve.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -623,7 +623,7 @@ jobs:
     name: "Package the chart"
     needs: [resolve, security_preflight, verify, workflow_scan, integration_check, scan]
     if: |
-      always() &&
+      !cancelled() &&
       needs.resolve.result == 'success' &&
       needs.verify.result == 'success' &&
       needs.workflow_scan.result == 'success' &&
@@ -739,7 +739,7 @@ jobs:
   release_approval:
     name: "⚠️ Approve to PUBLISH — nothing has been written yet"
     needs: [resolve, release_gate]
-    if: always() && needs.release_gate.result == 'success'
+    if: ${{ !cancelled() && needs.release_gate.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     environment: release-approval
@@ -791,7 +791,7 @@ jobs:
   publish_image:
     name: "Push the image by digest"
     needs: [resolve, release_approval]
-    if: always() && needs.release_approval.result == 'success'
+    if: ${{ !cancelled() && needs.release_approval.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     environment: release
@@ -930,7 +930,7 @@ jobs:
     name: "Publish the chart to the OCI registry"
     needs: [resolve, release_approval, publish_image]
     if: |
-      always() && needs.release_approval.result == 'success' &&
+      !cancelled() && needs.release_approval.result == 'success' &&
       needs.publish_image.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1027,7 +1027,7 @@ jobs:
     name: "Publish the chart repository index"
     needs: [resolve, release_approval, publish_image, publish_chart_oci]
     if: |
-      always() && needs.release_approval.result == 'success' &&
+      !cancelled() && needs.release_approval.result == 'success' &&
       needs.publish_image.result == 'success' &&
       needs.publish_chart_oci.result == 'success'
     runs-on: ubuntu-latest
@@ -1287,7 +1287,7 @@ jobs:
   scan_published:
     name: "Scan the published image"
     needs: [resolve, release_approval, publish_image]
-    if: always() && needs.release_approval.result == 'success' && needs.publish_image.result == 'success'
+    if: ${{ !cancelled() && needs.release_approval.result == 'success' && needs.publish_image.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -1409,7 +1409,7 @@ jobs:
     # version, so the release list never points at something not yet published.
     needs: [resolve, release_approval, publish_image, publish_chart_oci, publish_chart_index, scan_published]
     if: |
-      always() && needs.release_approval.result == 'success' &&
+      !cancelled() && needs.release_approval.result == 'success' &&
       needs.publish_image.result == 'success' &&
       needs.publish_chart_oci.result == 'success' &&
       needs.publish_chart_index.result == 'success' &&
@@ -1538,7 +1538,7 @@ jobs:
     name: "Move latest to the released version"
     needs: [resolve, release_approval, publish_image, github_release]
     if: |
-      always() && needs.release_approval.result == 'success' &&
+      !cancelled() && needs.release_approval.result == 'success' &&
       needs.publish_image.result == 'success' &&
       needs.github_release.result == 'success'
     runs-on: ubuntu-latest
@@ -1619,7 +1619,7 @@ jobs:
     name: "Refresh the Docker Hub page"
     needs: [resolve, release_approval, promote_latest, scan_published]
     if: |
-      always() && needs.promote_latest.result == 'success' &&
+      !cancelled() && needs.promote_latest.result == 'success' &&
       needs.scan_published.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -1662,7 +1662,7 @@ jobs:
     name: "Open or update an issue per CVE"
     needs: [resolve, release_approval, promote_latest, scan_published]
     if: |
-      always() && needs.promote_latest.result == 'success' &&
+      !cancelled() && needs.promote_latest.result == 'success' &&
       needs.scan_published.result == 'success'
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1752,7 +1752,7 @@ jobs:
     name: "Commit: create the Docker Hub version tag"
     needs: [resolve, publish_image, publish_chart_oci, publish_chart_index, scan_published, github_release, promote_latest, dockerhub_description, record_cves]
     if: |
-      always() &&
+      !cancelled() &&
       needs.publish_image.result == 'success' &&
       needs.publish_chart_oci.result == 'success' &&
       needs.publish_chart_index.result == 'success' &&
