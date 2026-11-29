@@ -34,6 +34,13 @@ RUN apk upgrade --no-cache zlib && apk add --no-cache ca-certificates
 
 COPY --from=build /workspace/webhook /usr/local/bin/webhook
 
+# The OS packages the webhook uses, for the scans: CVE pins and issues are
+# opened only for these. scripts/runtime_packages.sh says how they are found.
+COPY scripts/runtime_packages.sh /tmp/runtime_packages.sh
+RUN mkdir -p /usr/local/share/cert-manager-webhook-freemyip \
+    && sh /tmp/runtime_packages.sh > /usr/local/share/cert-manager-webhook-freemyip/runtime-packages \
+    && rm /tmp/runtime_packages.sh
+
 # Run as a non-root user for least-privilege operation
 USER nobody:nobody
 
