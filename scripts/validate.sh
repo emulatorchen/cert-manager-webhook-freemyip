@@ -11,7 +11,9 @@
 # CI installs both with sha256 verification (the docker-nginx-lego pattern).
 
 set -uo pipefail
-cd "$(git rev-parse --show-toplevel)" || exit 1
+# VALIDATE_ROOT points the rules at another tree: the rules gate's checkout of a
+# pull request, or a test fixture without git.
+cd "${VALIDATE_ROOT:-$(git rev-parse --show-toplevel)}" || exit 1
 
 WF=".github/workflows"
 TOOLS_DIR="${TOOLS_DIR:-}"
@@ -768,10 +770,11 @@ fi
 # softer setting reports everything and just does not fail the build.
 head_ "zizmor (blocking at ${BLOCK_SEVERITY:-CRITICAL})"
 if command -v zizmor >/dev/null 2>&1; then
-  # Files, not the directory: given a directory zizmor skips whatever a
-  # .gitignore lists, and --strict-collection fails on a file it cannot parse
-  # instead of skipping it with a warning.
-  zizmor --format plain --no-online-audits --strict-collection "$WF"/*.y*ml > /tmp/_zz.txt 2>&1
+  # --no-config: a zizmor.yml added by the change under review must not be able
+  # to switch audits off for that same change. Files, not the directory: given
+  # a directory zizmor skips whatever a .gitignore lists, and --strict-collection
+  # fails on a file it cannot parse instead of skipping it with a warning.
+  zizmor --format plain --no-online-audits --no-config --strict-collection "$WF"/*.y*ml > /tmp/_zz.txt 2>&1
   zz_rc=$?
   # 0 is clean and 10-14 are findings by severity; anything else means zizmor
   # did not finish, and an audit that did not run must not read as a pass.

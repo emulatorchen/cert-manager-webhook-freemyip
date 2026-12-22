@@ -175,12 +175,30 @@ jobs:
             echo "::warning::govulncheck found reachable vulnerabilities — the release gate blocks on these at CRITICAL,HIGH"
           fi
 
+  # The shell scripts' tests: the rules gate's check-change detection and
+  # validate.sh's VALIDATE_ROOT. Seconds to run, so on every pull request.
+  bats:
+    name: "Script tests (bats)"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: step-security/harden-runner@e14015d583714f6e62063499dc959a02595150a1 # v2.21.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7.0.0
+        with:
+          persist-credentials: false
+      - uses: ffurrer2/bats-action@a9be970594050d0c1fac81f8d35ac92c387a9b9e # v1.1.0
+        with:
+          args: ./tests
+
   # One stable context for branch protection to require. Without it the
   # ruleset has to name every job, which silently stops enforcing anything the
   # moment a job is renamed or a skip turns into a pass.
   ci_status:
     name: "CI status"
-    needs: [build, image, test]
+    needs: [build, image, test, bats]
     if: always()
     runs-on: ubuntu-latest
     permissions:
@@ -188,7 +206,7 @@ jobs:
     steps:
       - name: Check results
         env:
-          RESULTS: ${{ needs.build.result }} ${{ needs.image.result }} ${{ needs.test.result }}
+          RESULTS: ${{ needs.build.result }} ${{ needs.image.result }} ${{ needs.test.result }} ${{ needs.bats.result }}
         run: |
           echo "results: $RESULTS"
           for r in $RESULTS; do
