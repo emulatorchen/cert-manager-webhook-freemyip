@@ -4,7 +4,7 @@
 # Runs before the approval and changes nothing. The person approving is shown
 # what exists and what will happen to it, not asked to approve a version number.
 #
-# Env:     VERSION, HUB_REPO, REPO, OWNER, GH_TOKEN, ACTOR
+# Env:     VERSION, HUB_REPO, REPO, OWNER, GH_TOKEN, ACTOR, GITHUB_SHA (set by Actions)
 #          DIGEST   optional; the release passes the digest it pushed
 # Outputs: version hub_repo digest prev found
 
@@ -12,7 +12,7 @@ HERE=$(cd "$(dirname "$0")" && pwd)
 # shellcheck source=scripts/withdraw/lib.sh
 . "$HERE/lib.sh"
 
-need VERSION HUB_REPO REPO OWNER GH_TOKEN ACTOR
+need VERSION HUB_REPO REPO OWNER GH_TOKEN ACTOR GITHUB_SHA
 plain "$VERSION" || die "'${VERSION}' is not a plain version string"
 grep -qE '^[a-z0-9][a-z0-9._-]*/[a-z0-9][a-z0-9._-]*$' <<< "$HUB_REPO" \
   || die "DOCKERHUB_REPOSITORY '${HUB_REPO}' is not owner/name"
@@ -29,14 +29,8 @@ digest="${DIGEST:-}"
 [ -n "$digest" ] || digest=$(digest_of "${ghcr}:${VERSION}")
 if [ -n "$digest" ] && ! is_digest "$digest"; then die "'${digest}' is not a sha256 digest"; fi
 
-# The release that is live once this one is gone: the highest remaining published
-# version. Drafts, pre-releases and chart-releaser's own releases do not count.
-# A failed listing stops here. Read as "no earlier release", it would delete
-# latest instead of moving it back.
-tags=$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases \
-         --limit 100 --json tagName --jq '.[].tagName') || die "cannot list the releases"
-prev=$(printf '%s\n' "$tags" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vxF "v${VERSION}" \
-         | sed 's/^v//' | sort -V | tail -1)
+# The release that is live once this one is gone (previous_release in lib.sh).
+prev=$(previous_release) || die "cannot list the releases, or compare one with the default branch"
 
 found=0
 summary "## Withdrawing \`${VERSION}\`" "" \

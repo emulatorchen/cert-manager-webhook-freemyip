@@ -382,6 +382,10 @@ jobs:
   # Job-level concurrency, not workflow-level: freemyip stores exactly one TXT
   # value per domain, so this must never run beside the integration-tests
   # workflow, which shares this group.
+  #
+  # FREEMYIP_TOKEN and CERTBOT_EMAIL are the integration tests' repository
+  # secrets (see integration_tests.yaml). This job has to pass before the
+  # reviewer is asked to approve, so it cannot sit behind environment: release.
   integration_check:
     name: "Integration test (DNS-01 staging certificate)"
     needs: resolve
@@ -400,9 +404,9 @@ jobs:
       - name: Check configuration
         id: check
         env:
-          TOKEN: ${{ secrets.FREEMYIP_TOKEN }}
+          TOKEN: ${{ secrets.FREEMYIP_TOKEN }} # zizmor: ignore[secrets-outside-env] — see the note on this job
           DOMAIN: ${{ vars.FREEMYIP_DOMAIN }}
-          EMAIL: ${{ secrets.CERTBOT_EMAIL }}
+          EMAIL: ${{ secrets.CERTBOT_EMAIL }} # zizmor: ignore[secrets-outside-env] — see the note on this job
         run: |
           if [ -z "$TOKEN" ] || [ -z "$DOMAIN" ] || [ -z "$EMAIL" ]; then
             echo "::error::FREEMYIP_TOKEN, FREEMYIP_DOMAIN or CERTBOT_EMAIL is missing — a release must not publish untested"
@@ -434,8 +438,8 @@ jobs:
 
       - name: Install cert-manager and the webhook
         env:
-          TOKEN: ${{ secrets.FREEMYIP_TOKEN }}
-          EMAIL: ${{ secrets.CERTBOT_EMAIL }}
+          TOKEN: ${{ secrets.FREEMYIP_TOKEN }} # zizmor: ignore[secrets-outside-env] — see the note on this job
+          EMAIL: ${{ secrets.CERTBOT_EMAIL }} # zizmor: ignore[secrets-outside-env] — see the note on this job
         run: |
           set -euo pipefail
           kind load docker-image webhook:release-check --name release-check
