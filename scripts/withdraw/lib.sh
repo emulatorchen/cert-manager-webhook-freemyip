@@ -68,6 +68,26 @@ release_scan() {  # tag
   printf '%s\n' "$body" | scan_block
 }
 
+# The release that is live once VERSION is gone: the highest remaining published
+# version, without its v. Drafts, pre-releases and chart-releaser's own releases
+# do not count, and neither does a release whose tag is not in the history of
+# the commit this run checked out (GITHUB_SHA, on the default branch): its scan
+# goes back on the Docker Hub page and latest moves to its image, so a tag made
+# or moved anywhere else must not become the release to go back to. Fails when
+# it cannot list the releases or compare a tag, so a failure never passes for
+# "no earlier release", which would delete latest instead of moving it back.
+previous_release() {
+  local tags v status
+  tags=$(gh release list --repo "$REPO" --exclude-drafts --exclude-pre-releases \
+           --limit 100 --json tagName --jq '.[].tagName') || return 1
+  for v in $(printf '%s\n' "$tags" | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | grep -vxF "v${VERSION}" \
+               | sed 's/^v//' | sort -rV); do
+    status=$(gh api "repos/${REPO}/compare/v${v}...${GITHUB_SHA}" --jq .status) || return 1
+    if [ "$status" = ahead ] || [ "$status" = identical ]; then printf '%s\n' "$v"; return 0; fi
+    echo "::warning::release v${v} is left out: its tag is not in the default branch's history" >&2
+  done
+}
+
 # The Docker Hub page as it should read when PREV is the live release: the page
 # source with PREV's scan between the markers, or the source unchanged when PREV
 # has none. The block goes back through apply_scan.sh, so a restored scan meets
