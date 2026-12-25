@@ -100,7 +100,10 @@ jobs:
         if: steps.check.outputs.skip != 'true'
         run: |
           set -euo pipefail
-          BIN=$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.1 use -p path)
+          # A fixed control-plane version, the one client-go (v0.36.2) is built for:
+          # without one, setup-envtest takes whatever its live index lists newest,
+          # in the job that holds the freemyip token.
+          BIN=$(go run sigs.k8s.io/controller-runtime/tools/setup-envtest@v0.25.1 use 1.36.2 -p path)
           {
             echo "TEST_ASSET_ETCD=${BIN}/etcd"
             echo "TEST_ASSET_KUBE_APISERVER=${BIN}/kube-apiserver"
