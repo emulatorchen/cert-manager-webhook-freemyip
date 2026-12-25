@@ -17,24 +17,28 @@ name: "rules-gate"
 # takes nothing from the pull request but its commit.
 #
 # Any workflow can name a job "Rules gate status", so the verdict that counts is
-# a check run "Rules gate verdict" posted by the owner's GitHub App, which only
-# the verdict job below can act as.
+# a check run "Rules gate verdict" posted by the owner's GitHub App. Only the
+# verdict job below and the bot jobs that validate.sh lists (rule 12h) hold its
+# key.
 #
 # Settings it relies on: a repository Actions policy that allows
 # pull_request_target for this file, which GitHub blocks in public repositories
 # by default; an environment gate-change with the owner as required reviewer
-# and master as its only branch; the owner's GitHub App (checks: write only)
-# with its client ID in the repository variable RULES_GATE_APP_CLIENT_ID (a
-# repository variable, since the verdict job's if reads it) and its private key
-# as RULES_GATE_APP_KEY in an environment rules-gate that admits master only;
+# and master as its only branch; the owner's GitHub App (checks write here; the
+# bot workflows mint their pull-request tokens from it with contents and
+# pull-requests write) with its client ID in the repository variable
+# RULES_GATE_APP_CLIENT_ID (a repository variable, since the verdict job's if
+# reads it) and its private key as RULES_GATE_APP_KEY in an environment
+# rules-gate that admits master only;
 # and "Rules gate verdict" from that app required by the master ruleset.
 # Without the approval environment a change to the check fails here, and
 # without the app no verdict is posted.
 
 on:
   pull_request_target: # zizmor: ignore[dangerous-triggers] — the pull request is only read, never run; the one secret is in the verdict job, which takes only its commit
+    # master only: the gate reads the rules from the pull request's base, so a
+    # pull request into another branch would be judged by that branch's rules.
     branches:
-      - "main"
       - "master"
 
 permissions: {}
@@ -242,7 +246,9 @@ jobs:
   verdict:
     name: "Post the verdict as the rules-gate app"
     needs: status
-    if: ${{ always() && vars.RULES_GATE_APP_CLIENT_ID != '' }}
+    # A verdict counts for the commit, whichever pull request it came from, so
+    # only a run judged by the default branch's rules may post one.
+    if: ${{ always() && vars.RULES_GATE_APP_CLIENT_ID != '' && github.event.pull_request.base.ref == github.event.repository.default_branch }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     environment: rules-gate
