@@ -274,7 +274,7 @@ jobs:
     environment: cve-autofix
     permissions:
       contents: read
-      # GITHUB_TOKEN, not the PAT: reads the open security pull requests to
+      # GITHUB_TOKEN, not the app's token: reads the open security pull requests to
       # skip CVEs already being fixed, and comments on a CVE's issue when its
       # pin cannot be installed. Without these the calls failed silently.
       pull-requests: read
@@ -284,16 +284,17 @@ jobs:
         with:
           egress-policy: audit
 
-      # A fine-grained token, never a classic one. GitHub's deployment-approval
-      # endpoint accepts classic PATs with repo scope, so a classic token stored
-      # here would let any job in this repository approve a release.
-      - name: Check the token
+      # The owner's GitHub App opens the PR, not a personal token: its token lasts
+      # an hour, reaches only this repository, and cannot approve the PR it opens
+      # or a release. Only whether the key is set reaches this step, not the key.
+      - name: Check the app
         id: token
         env:
-          TOKEN: ${{ secrets.CVE_AUTOFIX_TOKEN }}
+          CLIENT_ID: ${{ vars.RULES_GATE_APP_CLIENT_ID }}
+          KEY_SET: ${{ secrets.RULES_GATE_APP_KEY != '' }}
         run: |
-          if [ -z "$TOKEN" ]; then
-            echo "::warning::CVE_AUTOFIX_TOKEN is not set — no auto-fix pull request will be opened. Findings are still tracked as issues."
+          if [ -z "$CLIENT_ID" ] || [ "$KEY_SET" != true ]; then
+            echo "::warning::the GitHub App is not set up (RULES_GATE_APP_CLIENT_ID, RULES_GATE_APP_KEY) — no auto-fix pull request will be opened. Findings are still tracked as issues."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -472,11 +473,21 @@ jobs:
       # step to pick up, and re-running the scan updates the existing pull
       # request rather than opening a second one. docker-nginx-lego uses the
       # same action for its bump and auto-fix pull requests.
+      - name: Get a token for the app
+        id: app
+        if: steps.token.outputs.skip != 'true' && steps.fix.outputs.changed == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RULES_GATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RULES_GATE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Open or update the auto-fix pull request
         if: steps.token.outputs.skip != 'true' && steps.fix.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@c0f553fe549906ede9cf27b5156039d195d2ece0 # v8.1.0
         with:
-          token: ${{ secrets.CVE_AUTOFIX_TOKEN }}
+          token: ${{ steps.app.outputs.token }}
           base: ${{ github.event.repository.default_branch }}
           branch: fix/cve-os-packages
           delete-branch: true
@@ -508,13 +519,14 @@ jobs:
         with:
           egress-policy: audit
 
-      - name: Check the token
+      - name: Check the app
         id: token
         env:
-          TOKEN: ${{ secrets.CVE_AUTOFIX_TOKEN }}
+          CLIENT_ID: ${{ vars.RULES_GATE_APP_CLIENT_ID }}
+          KEY_SET: ${{ secrets.RULES_GATE_APP_KEY != '' }}
         run: |
-          if [ -z "$TOKEN" ]; then
-            echo "::warning::CVE_AUTOFIX_TOKEN is not set — no Go module pull request will be opened. Findings are still tracked as issues."
+          if [ -z "$CLIENT_ID" ] || [ "$KEY_SET" != true ]; then
+            echo "::warning::the GitHub App is not set up (RULES_GATE_APP_CLIENT_ID, RULES_GATE_APP_KEY) — no Go module pull request will be opened. Findings are still tracked as issues."
             echo "skip=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -597,11 +609,21 @@ jobs:
             sed 's/^/- /' ids.txt
           } > /tmp/go-pr.md
 
+      - name: Get a token for the app
+        id: app
+        if: steps.token.outputs.skip != 'true' && steps.bump.outputs.changed == 'true'
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          client-id: ${{ vars.RULES_GATE_APP_CLIENT_ID }}
+          private-key: ${{ secrets.RULES_GATE_APP_KEY }}
+          permission-contents: write
+          permission-pull-requests: write
+
       - name: Open or update the Go module pull request
         if: steps.token.outputs.skip != 'true' && steps.bump.outputs.changed == 'true'
         uses: peter-evans/create-pull-request@c0f553fe549906ede9cf27b5156039d195d2ece0 # v8.1.0
         with:
-          token: ${{ secrets.CVE_AUTOFIX_TOKEN }}
+          token: ${{ steps.app.outputs.token }}
           base: ${{ github.event.repository.default_branch }}
           branch: fix/cve-go-modules
           delete-branch: true
