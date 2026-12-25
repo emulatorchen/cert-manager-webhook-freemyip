@@ -50,6 +50,123 @@ triggers() {
   ' "$1" | sort -u
 }
 
+# JOBS_AWK: the job reader the approval and secret rules share, put in front of
+# a rule's own awk program. A job is a line '  <id>:' and its keys are lines
+# '    <key>:'; rule 0b refuses every other way of writing them. For each job it
+# keeps the environment (lowercase, "?" when it is not a plain name), the jobs
+# it needs, its if: condition and the text of every ${{ }} in it (lowercase:
+# GitHub ignores the case of secret names, functions and string comparisons).
+# Its END block works out jcov[job]: the job runs only after the approval job
+# (the awk variable APPROVAL) succeeded, directly or through other such jobs.
+IFS= read -r -d '' JOBS_AWK <<'AWK'
+  function jtrim(s) { sub(/^[[:space:]]+/, "", s); sub(/[[:space:]]+$/, "", s); return s }
+  # The if: as a bare expression, or "!" when it cannot be read with certainty:
+  # text around a ${{ }} makes GitHub read the whole if: as a string, and a #
+  # can only be a comment there.
+  function jexpr(c) {
+    c = tolower(jtrim(c)); sub(/^[|>][-+]?/, "", c); c = jtrim(c)
+    if (c ~ /^".*"$/) c = substr(c, 2, length(c) - 2)
+    if (index(c, "${{")) {
+      if (c !~ /^\$\{\{.*\}\}$/) return "!"
+      c = substr(c, 4, length(c) - 5)
+      if (index(c, "${{") || index(c, "}}")) return "!"
+    }
+    if (index(c, "#")) return "!"
+    return jtrim(c)
+  }
+  # Splits c at each && outside parentheses and strings into jcj[1..n] and
+  # returns n, or -1 when an || or an unbalanced parenthesis is outside them.
+  function jconj(c,   i, ch, d, q, cur, n) {
+    split("", jcj); d = 0; q = 0; cur = ""; n = 0
+    for (i = 1; i <= length(c); i++) {
+      ch = substr(c, i, 1)
+      if (q) { cur = cur ch; if (ch == "\047") q = 0; continue }
+      if (ch == "\047") q = 1
+      else if (ch == "(") d++
+      else if (ch == ")") { d--; if (d < 0) return -1 }
+      else if (d == 0 && substr(c, i, 2) == "&&") { jcj[++n] = cur; cur = ""; i++; continue }
+      else if (d == 0 && substr(c, i, 2) == "||") return -1
+      cur = cur ch
+    }
+    if (d != 0 || q) return -1
+    jcj[++n] = cur
+    return n
+  }
+  # Whether job j needs job k and runs only if k succeeded. An if: without a
+  # status function runs a job only when every job it needs succeeded. With one
+  # (success, always, failure, cancelled) the if: must say so itself, as a
+  # needs.<k>.result == 'success' joined to the rest with && at the top.
+  function jafter(j, k,   c, n, i, t) {
+    if (index(jneeds[j], " " tolower(k) " ") == 0) return 0
+    c = jcond[j]
+    if (c == "!") return 0
+    if (c !~ /(success|always|failure|cancelled)[[:space:]]*\(/) return 1
+    n = jconj(c)
+    for (i = 1; i <= n; i++) {
+      t = jcj[i]; gsub(/[[:space:]]/, "", t)
+      if (t == "needs." tolower(k) ".result==\047success\047") return 1
+    }
+    return 0
+  }
+  {
+    jline = $0; jx = ""
+    if (jopen) {
+      jp = index(jline, "}}")
+      if (jp) { jx = substr(jline, 1, jp - 1); jline = substr(jline, jp + 2); jopen = 0 }
+      else { jx = jline; jline = "" }
+    }
+    while ((jp = index(jline, "${{")) > 0) {
+      jline = substr(jline, jp + 3); jq = index(jline, "}}")
+      if (jq == 0) { jx = jx " " jline; jopen = 1; break }
+      jx = jx " " substr(jline, 1, jq - 1); jline = substr(jline, jq + 2)
+    }
+    jx = tolower(jx)
+  }
+  /^jobs:/ { jin = 1; jcur = "" }
+  jin && /^[^[:space:]#]/ && !/^jobs:/ { jin = 0; jcur = "" }
+  jin && /^    [^ ]/ { jinif = 0; jinneeds = 0 }
+  jin && /^  [A-Za-z_][A-Za-z0-9_-]*:/ {
+    jcur = $1; sub(/:$/, "", jcur); jorder[++jm] = jcur; jinif = 0; jinneeds = 0
+  }
+  jin && jcur != "" && jinif && /^     / { jcond[jcur] = jcond[jcur] " " $0 }
+  jin && jcur != "" && jinneeds && /^      - / {
+    jv = $0; sub(/^      - /, "", jv); sub(/[[:space:]]#.*$/, "", jv); gsub(/["\047]/, "", jv)
+    jneeds[jcur] = jneeds[jcur] tolower(jtrim(jv)) " "
+  }
+  jin && jcur != "" && /^    needs:/ {
+    jv = $0; sub(/^    needs:/, "", jv); sub(/[[:space:]]#.*$/, "", jv); gsub(/[][,"\047]/, " ", jv)
+    jv = tolower(jtrim(jv)); gsub(/[[:space:]]+/, " ", jv)
+    jneeds[jcur] = " " jv; if (jv != "") jneeds[jcur] = jneeds[jcur] " "
+    jinneeds = (jv == "")
+  }
+  jin && jcur != "" && /^    if:/ { jv = $0; sub(/^    if:/, "", jv); jcond[jcur] = jv; jinif = 1 }
+  jin && jcur != "" && /^    environment:/ {
+    jv = $0; sub(/^    environment:/, "", jv); sub(/[[:space:]]#.*$/, "", jv); jv = tolower(jtrim(jv))
+    jenv[jcur] = (jv ~ /^[a-z0-9][a-z0-9_-]*$/) ? jv : "?"
+  }
+  jin && jcur != "" && /^    continue-on-error:/ { jcoe[jcur] = 1 }
+  jin && jcur != "" { jsec[jcur] = jsec[jcur] " " jx }
+  END {
+    for (ji = 1; ji <= jm; ji++) {
+      jj = jorder[ji]; jcond[jj] = jexpr(jcond[jj])
+      # An approval that cannot fail approves nothing.
+      if (jenv[jj] == APPROVAL && !(jj in jcoe)) jappr[jj] = 1
+    }
+    for (jpass = 1; jpass <= jm; jpass++) {
+      jchanged = 0
+      for (ji = 1; ji <= jm; ji++) {
+        jj = jorder[ji]
+        if (jj in jcov || jj in jappr) continue
+        for (jk = 1; jk <= jm; jk++) {
+          jo = jorder[jk]
+          if ((jo in jappr || jo in jcov) && jafter(jj, jo)) { jcov[jj] = 1; jchanged = 1; break }
+        }
+      }
+      if (!jchanged) break
+    }
+  }
+AWK
+
 # ── 0. the workflow directory holds only plain workflow files ────────────────
 # Every rule below reads "$WF"/*.y*ml as text, and that glob skips a hidden
 # file (.x.yml). Carriage returns or a byte-order mark change what the text
@@ -74,6 +191,69 @@ plain_files() {
 }
 plain=$(plain_files)
 if [ -n "$plain" ]; then printf '%s\n' "$plain"; FAIL=1; else ok "only plain .yml/.yaml files"; fi
+
+# ── 0b. jobs are written in the one layout the rules read ────────────────────
+# The rules read jobs as text: a job is a line '  <id>:', its keys are lines
+# '    <key>:' and what a key holds starts six spaces in. YAML can write the same
+# job in other ways (a quoted key, another indentation, a flow map, an anchor,
+# an alias, a tag or a merge key), and each one would hide a job, its
+# environment or its permissions from the rules, so every other way is
+# refused. An environment is named plainly and in lowercase, as GitHub ignores
+# the case of the name.
+head_ "Jobs are written in the layout the rules read"
+for f in "$WF"/*.y*ml; do
+  awk -v F="$(basename "$f")" '
+    function no(m) { printf "  FAIL  %s:%d %s\n", F, NR, m }
+    BEGIN { blk = -1 }
+    /^[[:space:]]*$/ { next }
+    { ind = match($0, /[^ ]/) - 1; c = substr($0, ind + 1, 1) }
+    # The text of a | or > block is no YAML.
+    blk >= 0 && ind > blk { next }
+    { blk = -1 }
+    c == "\t" && ind < 8 { no("indented with a tab"); next }
+    c == "#" { next }
+    $0 ~ /^[[:space:]]*(-[[:space:]]+)?["\047]?[A-Za-z0-9_.-]+["\047]?[[:space:]]*:[[:space:]]+[&*!]/ ||
+    $0 ~ /^[[:space:]]*-[[:space:]]+[&*!]/ || $0 ~ /^[[:space:]]*(-[[:space:]]+)?<<[[:space:]]*:/ {
+      no("a YAML anchor, alias, tag or merge key")
+    }
+    $0 ~ /:[[:space:]]+[|>][-+0-9]*[[:space:]]*(#.*)?$/ { blk = ind }
+    ind == 0 {
+      injobs = ($0 ~ /^jobs:[[:space:]]*(#.*)?$/); want = 0; text = 0
+      if (!injobs && $0 ~ /^["\047]?jobs["\047]?[[:space:]]*:/) no("jobs: not written as \"jobs:\"")
+      next
+    }
+    !injobs { next }
+    want && ind != want { no("expected " want " spaces of indentation here, not " ind) }
+    { want = 0 }
+    # What a key with a value on its own line goes on to hold: a block of text,
+    # a plain value or a flow list over several lines.
+    text && ind > 4 { next }
+    { text = 0 }
+    ind == 2 {
+      if ($0 ~ /^  [A-Za-z_][A-Za-z0-9_-]*:[[:space:]]*(#.*)?$/) want = 4
+      else no("a job not written as \"  <id>:\"")
+      next
+    }
+    ind == 4 {
+      if ($0 !~ /^    [a-z][a-z0-9_-]*:([[:space:]]|$)/) { no("a job key not written as \"    <key>:\""); next }
+      v = $0; sub(/^    [a-z0-9_-]+:[[:space:]]*/, "", v); sub(/[[:space:]]+#.*$/, "", v)
+      if (v == "") want = 6
+      else if (v ~ /^\{/ && v !~ /^\{[[:space:]]*\}$/) no("a job key holding a flow map")
+      else text = 1
+      if ($0 ~ /^    environment:/ && v !~ /^[a-z0-9][a-z0-9_-]*$/) no("an environment not named plainly in lowercase")
+      next
+    }
+    # One level down a key may be quoted ("id-token"); the rules that read
+    # these keys drop the quotes.
+    ind == 6 {
+      if ($0 !~ /^      (- |["\047]?[A-Za-z_][A-Za-z0-9_-]*["\047]?:([[:space:]]|$))/) no("a key under a job not written plainly")
+      next
+    }
+    ind < 6 { no(ind " spaces of indentation among the jobs") }
+  ' "$f" || echo "  FAIL  $(basename "$f"): the rule could not read it"
+done > /tmp/_layout.txt
+if [ -s /tmp/_layout.txt ]; then cat /tmp/_layout.txt; FAIL=1; else ok "every job in the plain layout"; fi
+rm -f /tmp/_layout.txt
 
 # ── 1. actionlint (also validates YAML syntax) ───────────────────────────────
 head_ "actionlint / YAML syntax"
@@ -193,10 +373,11 @@ cat /tmp/_img.txt; grep -q FAIL /tmp/_img.txt && FAIL=1; rm -f /tmp/_img.txt
 # ── 3. no workflow-level write permission (must be job-scoped) ───────────────
 head_ "Rule 4 — write permissions are job-scoped"
 for f in "$WF"/*.y*ml; do
+  # write-all, or a flow map, on the permissions: line itself counts too.
   w=$(awk '
-    /^permissions:/ {inblk=1; next}
+    /^["\047]?permissions["\047]?[[:space:]]*:/ { inblk=1; v=$0; sub(/[[:space:]]#.*$/, "", v); if (v ~ /write/) print; next }
     inblk && /^[^[:space:]]/ {inblk=0}
-    inblk && /:[[:space:]]*write([[:space:]]|$)/ {print}
+    inblk && /:[[:space:]]*["\047]?write/ {print}
   ' "$f")
   if [ -z "$w" ]; then ok "$(basename "$f"): none"
   else bad "$(basename "$f"): workflow-level write permission"; printf '%s\n' "$w" | sed 's/^/        /'; fi
@@ -205,7 +386,7 @@ done
 # ── 4. no publish credentials in pull_request-triggered workflows ────────────
 head_ "Rule 2 — no publish credentials in PR-triggered workflows"
 for f in "$WF"/*.y*ml; do
-  grep -q 'pull_request' <<< "$(awk '/^on:/{o=1;next} /^[^[:space:]]/{o=0} o' "$f")" || continue
+  grep -qE '^pull_request(_target)?$' <<< "$(triggers "$f")" || continue
   # Needles are written with an explicit space class before the colon so this
   # line does not itself look like a leaked credential to the outbound guard.
   hits=$(grep -nE 'password[[:space:]]*:|NODE_AUTH[_]TOKEN|PYPI_API[_]TOKEN|OSSRH[_]PASSWORD|push:[[:space:]]*true' "$f")
@@ -291,11 +472,11 @@ fi
 # reviewer so that seven publishing jobs do not mean seven prompts. Treating
 # any environment as "gated" would therefore pass a job that publishes with
 # nobody approving anything. What has to hold is that every publishing job is,
-# or descends from, a job in APPROVAL_ENV.
+# or descends from, a job in APPROVAL_ENV (JOBS_AWK's jcov).
 head_ "Rule 4/5 — publishing jobs sit behind the approval environment"
 APPROVAL_ENV="${APPROVAL_ENV:-release-approval}"
 for f in "$WF"/*.y*ml; do
-  awk -v F="$(basename "$f")" -v APPROVAL="$APPROVAL_ENV" '
+  awk -v F="$(basename "$f")" -v APPROVAL="$APPROVAL_ENV" "$JOBS_AWK"'
     # A comment block at job indentation introduces the job BELOW it, not the
     # one above. Buffering those and handing them to the next job is what stops
     # a comment mentioning another job being read as part of this one — which
@@ -311,32 +492,10 @@ for f in "$WF"/*.y*ml; do
     function flush() { bodies[job] = body; order[++n] = job }
     END {
       if (job != "") flush()
-      # Only the approval environment counts as an approver.
-      for (j in bodies)
-        if (bodies[j] ~ ("environment:[[:space:]]*" APPROVAL "[[:space:]]*$") ||
-            bodies[j] ~ ("environment:[[:space:]]*" APPROVAL "[^A-Za-z0-9_-]")) approver[j] = 1
-
-      # Reachability, not just direct needs. A publishing job four hops below
-      # the approval is still governed by it, and checking one hop would have
-      # forced every job to declare the environment — the seven-prompt problem
-      # this split exists to solve.
-      for (j in bodies) {
-        b = bodies[j]
-        if (match(b, /needs:[^\n]*/)) needs[j] = substr(b, RSTART, RLENGTH)
-        else needs[j] = ""
-      }
-      for (pass = 1; pass <= n; pass++) {
-        changed = 0
-        for (j in bodies) {
-          if (j in covered || j in approver) continue
-          for (k in bodies) {
-            if (!(k in approver) && !(k in covered)) continue
-            if (index(needs[j], k)) { covered[j] = 1; changed = 1; break }
-          }
-        }
-        if (!changed) break
-      }
-
+      # Reachability, not just direct needs (jcov). A publishing job four hops
+      # below the approval is still governed by it, and checking one hop would
+      # have forced every job to declare the environment — the seven-prompt
+      # problem this split exists to solve.
       for (i = 1; i <= n; i++) {
         j = order[i]; b = bodies[j]
         pub = (b ~ /push:[[:space:]]*true/) || (b ~ /helm push/) \
@@ -345,12 +504,12 @@ for f in "$WF"/*.y*ml; do
         # A job may opt out with a marker naming its reason. Only for work that
         # publishes nothing anyone would pull.
         if (b ~ /no-release-gate:/) { printf "  ok    %s:%s exempt, see marker\n", F, j; continue }
-        if (j in approver) { printf "  ok    %s:%s is the approval job\n", F, j; continue }
-        if (j in covered)  { printf "  ok    %s:%s behind %s\n", F, j, APPROVAL; continue }
+        if (j in jappr) { printf "  ok    %s:%s is the approval job\n", F, j; continue }
+        if (j in jcov)  { printf "  ok    %s:%s behind %s\n", F, j, APPROVAL; continue }
         printf "  FAIL  %s:%s publishes without %s upstream\n", F, j, APPROVAL
       }
     }
-  ' "$f"
+  ' "$f" || echo "  FAIL  $(basename "$f"): the rule could not read it"
 done > /tmp/_env.txt
 [ -s /tmp/_env.txt ] && cat /tmp/_env.txt || echo "  ok    no publishing jobs found"
 grep -q FAIL /tmp/_env.txt && FAIL=1; rm -f /tmp/_env.txt
@@ -476,46 +635,52 @@ done
 #                        for the description and which can do anything the
 #                        account can. It is deliberately NOT in `release`, so
 #                        no publishing job can read it.
+#
+# Secret names are matched in lowercase, as GitHub ignores their case. Reading
+# a secret any other way than secrets.<NAME> is refused by rule 12a.
 head_ "Rule 4 — Docker Hub credentials only in environment-gated jobs"
 for f in "$WF"/*.y*ml; do
-  grep -qE 'secrets\.DOCKERHUB' "$f" || continue
-  awk -v F="$(basename "$f")" '
-    /^jobs:/ {injobs=1; next}
-    injobs && /^  #/ { pend = pend $0 "\n"; next }
-    injobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { if (job!="") flush(); job=$1; sub(/:$/,"",job); body=pend; pend=""; next }
-    injobs { if (pend != "") { body = body pend; pend = "" } body = body $0 "\n" }
-    END {if (job!="") flush()}
-    function flush() {
-      if (body !~ /secrets\.DOCKERHUB/) return
-      # A job that calls a local reusable workflow cannot declare an
-      # environment — the callee does. Passing the username on is fine; passing
-      # a write-capable credential is not, and the callee could not use it
-      # anyway, because an environment secret always beats a passed one.
-      if (body ~ /uses:[[:space:]]*\.\/\.github\/workflows\//) {
-        if (body ~ /secrets\.DOCKERHUB_(PASSWORD|RELEASE_TOKEN):/) {
-          printf "  FAIL  %s:%s passes a write-capable Docker Hub credential into a called workflow\n", F, job
-        } else {
-          printf "  ok    %s:%s calls a reusable workflow; the environment is declared there\n", F, job
+  awk -v F="$(basename "$f")" -v APPROVAL="${APPROVAL_ENV:-release-approval}" "$JOBS_AWK"'
+    END {
+      for (i = 1; i <= jm; i++) {
+        j = jorder[i]; x = jsec[j]
+        if (x !~ /secrets\.dockerhub/) continue
+        if (jenv[j] != "release" && jenv[j] != "dockerhub-metadata") {
+          printf "  FAIL  %s:%s uses Docker Hub credentials outside a gated environment\n", F, j
+          continue
         }
-        return
+        # The account password is strictly narrower than the rest: only the
+        # metadata environment may hold it.
+        if (x ~ /secrets\.dockerhub_password/ && jenv[j] != "dockerhub-metadata") {
+          printf "  FAIL  %s:%s reads DOCKERHUB_PASSWORD outside environment: dockerhub-metadata\n", F, j
+          continue
+        }
+        printf "  ok    %s:%s gated\n", F, j
       }
-      gated = (body ~ /environment:[[:space:]]*(release|dockerhub-metadata)/)
-      if (!gated) {
-        printf "  FAIL  %s:%s uses Docker Hub credentials outside a gated environment\n", F, job
-        return
-      }
-      # The account password is strictly narrower than the rest: only the
-      # metadata environment may hold it.
-      if (body ~ /secrets\.DOCKERHUB_PASSWORD/ && body !~ /environment:[[:space:]]*dockerhub-metadata/) {
-        printf "  FAIL  %s:%s reads DOCKERHUB_PASSWORD outside environment: dockerhub-metadata\n", F, job
-        return
-      }
-      printf "  ok    %s:%s gated\n", F, job
     }
-  ' "$f"
+  ' "$f" || echo "  FAIL  $(basename "$f"): the rule could not read it"
 done > /tmp/_dh.txt
 [ -s /tmp/_dh.txt ] && cat /tmp/_dh.txt || echo "  ok    no Docker Hub usage found"
 grep -q FAIL /tmp/_dh.txt && FAIL=1; rm -f /tmp/_dh.txt
+
+# ── 12a. secrets are read by name, inside a job ──────────────────────────────
+# The secret rules see a secret only as secrets.<NAME>. secrets['NAME'],
+# secrets[some.value] and toJSON(secrets) read the same secrets, or all of
+# them, under no name the rules could check. A secret read outside a job (the
+# workflow's own env:) reaches every job without any of them naming it.
+head_ "Secrets are read as secrets.<NAME>, inside a job"
+for f in "$WF"/*.y*ml; do
+  awk -v F="$(basename "$f")" "$JOBS_AWK"'
+    jx != "" {
+      y = jx; gsub(/secrets\.[a-z0-9_]+/, "", y)
+      if (y ~ /(^|[^a-z0-9_.])secrets([^a-z0-9_]|$)/) printf "  FAIL  %s:%d reads secrets other than as secrets.<NAME>\n", F, NR
+      y = jx " "; gsub(/secrets\.github_token[^a-z0-9_]/, " ", y)
+      if (jcur == "" && y ~ /secrets\./) printf "  FAIL  %s:%d reads a secret outside a job\n", F, NR
+    }
+  ' "$f" || echo "  FAIL  $(basename "$f"): the rule could not read it"
+done > /tmp/_byname.txt
+if [ -s /tmp/_byname.txt ]; then cat /tmp/_byname.txt; FAIL=1; else ok "every secret read by name inside a job"; fi
+rm -f /tmp/_byname.txt
 
 # ── 12b. every non-GITHUB_TOKEN secret sits behind an environment ────────────
 # A workflow_dispatch can be started from any ref by anyone with write access,
@@ -528,22 +693,20 @@ grep -q FAIL /tmp/_dh.txt && FAIL=1; rm -f /tmp/_dh.txt
 # token writes one TXT record, the address registers with Let's Encrypt staging.
 head_ "Secrets other than GITHUB_TOKEN are environment-gated"
 for f in "$WF"/*.y*ml; do
-  grep -qE 'secrets\.[A-Z_]+' "$f" || continue
-  awk -v F="$(basename "$f")" '
-    /^jobs:/ {injobs=1; next}
-    injobs && /^  #/ { pend = pend $0 "\n"; next }
-    injobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { if (job!="") flush(); job=$1; sub(/:$/,"",job); body=pend; pend=""; next }
-    injobs { if (pend != "") { body = body pend; pend = "" } body = body $0 "\n" }
-    END {if (job!="") flush()}
-    function flush(  tmp) {
-      tmp = body
-      gsub(/secrets\.(GITHUB_TOKEN|FREEMYIP_TOKEN|CERTBOT_EMAIL|DOCKERHUB_USERNAME)/, "", tmp)
-      if (tmp !~ /secrets\.[A-Z_]+/) return
-      if (body ~ /uses:[[:space:]]*\.\/\.github\/workflows\//) return
-      if (body ~ /environment:[[:space:]]*[a-z-]+/) printf "  ok    %s:%s gated\n", F, job
-      else                                          printf "  FAIL  %s:%s reads a privileged secret without an environment\n", F, job
+  awk -v F="$(basename "$f")" -v APPROVAL="${APPROVAL_ENV:-release-approval}" "$JOBS_AWK"'
+    END {
+      for (i = 1; i <= jm; i++) {
+        j = jorder[i]; x = jsec[j]; priv = 0
+        while (match(x, /secrets\.[a-z0-9_]+/)) {
+          s = substr(x, RSTART + 8, RLENGTH - 8); x = substr(x, RSTART + RLENGTH)
+          if (s !~ /^(github_token|freemyip_token|certbot_email|dockerhub_username)$/) priv = 1
+        }
+        if (!priv) continue
+        if (jenv[j] != "") printf "  ok    %s:%s gated\n", F, j
+        else               printf "  FAIL  %s:%s reads a privileged secret without an environment\n", F, j
+      }
     }
-  ' "$f"
+  ' "$f" || echo "  FAIL  $(basename "$f"): the rule could not read it"
 done > /tmp/_sec.txt
 [ -s /tmp/_sec.txt ] && cat /tmp/_sec.txt || echo "  ok    no privileged secrets outside GITHUB_TOKEN"
 grep -q FAIL /tmp/_sec.txt && FAIL=1; rm -f /tmp/_sec.txt
@@ -560,35 +723,26 @@ grep -q FAIL /tmp/_sec.txt && FAIL=1; rm -f /tmp/_sec.txt
 # dockerhub-metadata is listed too: the Docker Hub account password is used
 # only by a release or a withdrawal, after the approval, and by nothing that
 # runs on its own.
+#
+# "Descends from it" means runs only once the approval succeeded (JOBS_AWK's
+# jcov): a job with if: always() also runs after the approval was rejected.
+# An environment that is not a plain name ("?") may be any of them.
 head_ "Credential environments are reachable only through the approval"
 CRED_ENVS="${CRED_ENVS:-release dockerhub-metadata}"
 for f in "$WF"/*.y*ml; do
-  awk -v F="$(basename "$f")" -v APPROVAL="${APPROVAL_ENV:-release-approval}" -v CRED="$CRED_ENVS" '
-    BEGIN { n = split(CRED, c, " "); for (i = 1; i <= n; i++) cred[c[i]] = 1 }
-    /^jobs:/ {injobs=1; next}
-    injobs && /^  #/ { next }
-    injobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job=$1; sub(/:$/,"",job); order[++m]=job; next }
-    injobs && job != "" && /^    needs:/ { needs[job] = $0 }
-    injobs && job != "" && /^    environment:/ { e=$2; env[job]=e; if (e == APPROVAL) approver[job]=1 }
+  awk -v F="$(basename "$f")" -v APPROVAL="${APPROVAL_ENV:-release-approval}" -v CRED="$CRED_ENVS" "$JOBS_AWK"'
+    BEGIN { n = split(CRED, c, " "); for (i = 1; i <= n; i++) cred[c[i]] = 1; cred["?"] = 1 }
     END {
-      for (pass = 1; pass <= m; pass++) {
-        changed = 0
-        for (i = 1; i <= m; i++) {
-          j = order[i]
-          if (j in covered || j in approver) continue
-          for (k in approver) if (index(needs[j], k)) { covered[j]=1; changed=1 }
-          for (k in covered)  if (!(j in covered) && index(needs[j], k)) { covered[j]=1; changed=1 }
-        }
-        if (!changed) break
-      }
-      for (i = 1; i <= m; i++) {
-        j = order[i]
-        if (!(env[j] in cred)) continue
-        if (j in covered) printf "  ok    %s:%s (%s) behind %s\n", F, j, env[j], APPROVAL
-        else              printf "  FAIL  %s:%s reads the %s environment without passing %s\n", F, j, env[j], APPROVAL
+      for (i = 1; i <= jm; i++) {
+        j = jorder[i]
+        if (jenv[j] == APPROVAL && (j in jcoe))
+          printf "  FAIL  %s:%s is the approval with continue-on-error, so it cannot stop anything\n", F, j
+        if (!(jenv[j] in cred)) continue
+        if (j in jcov) printf "  ok    %s:%s (%s) behind %s\n", F, j, jenv[j], APPROVAL
+        else           printf "  FAIL  %s:%s reads the %s environment without passing %s\n", F, j, jenv[j], APPROVAL
       }
     }
-  ' "$f"
+  ' "$f" || echo "  FAIL  $(basename "$f"): the rule could not read it"
 done > /tmp/_cred.txt
 [ -s /tmp/_cred.txt ] && cat /tmp/_cred.txt || echo "  ok    no job uses a credential environment"
 grep -q FAIL /tmp/_cred.txt && FAIL=1; rm -f /tmp/_cred.txt
@@ -601,37 +755,25 @@ grep -q FAIL /tmp/_cred.txt && FAIL=1; rm -f /tmp/_cred.txt
 # rollback and withdraw remove versions without any personal token. It is not
 # an environment secret, so the rule above cannot see it: this one holds every
 # job asking for packages: write to the same standard — the approval job, or
-# downstream of it through `needs`.
+# downstream of it through `needs` (JOBS_AWK's jcov). write-all includes it.
 head_ "Package write access is reachable only through the approval"
 for f in "$WF"/*.y*ml; do
-  awk -v F="$(basename "$f")" -v APPROVAL="${APPROVAL_ENV:-release-approval}" '
+  awk -v F="$(basename "$f")" -v APPROVAL="${APPROVAL_ENV:-release-approval}" "$JOBS_AWK"'
     /^jobs:/ {injobs=1; next}
     injobs && /^  #/ { next }
-    injobs && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ { job=$1; sub(/:$/,"",job); order[++m]=job; inperm=0; next }
-    injobs && job != "" && /^    needs:/ { needs[job] = $0 }
-    injobs && job != "" && /^    environment:/ { if ($2 == APPROVAL) approver[job]=1 }
-    injobs && job != "" && /^    permissions:/ { inperm=1; next }
+    injobs && /^  [A-Za-z0-9_-]+:/ { job=$1; sub(/:$/,"",job); inperm=0; next }
+    injobs && job != "" && /^    permissions:/ { inperm=1; if ($0 ~ /write-all/) pw[job]=1; next }
     injobs && job != "" && inperm && /^    [a-z]/ { inperm=0 }
-    injobs && job != "" && inperm && /^      (packages|actions):[[:space:]]*write/ { pw[job]=1 }
+    injobs && job != "" && inperm && /^      ["\047]?(packages|actions)["\047]?:[[:space:]]*["\047]?write/ { pw[job]=1 }
     END {
-      for (pass = 1; pass <= m; pass++) {
-        changed = 0
-        for (i = 1; i <= m; i++) {
-          j = order[i]
-          if (j in covered || j in approver) continue
-          for (k in approver) if (index(needs[j], k)) { covered[j]=1; changed=1 }
-          for (k in covered)  if (!(j in covered) && index(needs[j], k)) { covered[j]=1; changed=1 }
-        }
-        if (!changed) break
-      }
-      for (i = 1; i <= m; i++) {
-        j = order[i]
+      for (i = 1; i <= jm; i++) {
+        j = jorder[i]
         if (!(j in pw)) continue
-        if (j in covered || j in approver) printf "  ok    %s:%s packages: write behind %s\n", F, j, APPROVAL
+        if (j in jcov || j in jappr) printf "  ok    %s:%s packages: write behind %s\n", F, j, APPROVAL
         else printf "  FAIL  %s:%s asks for packages: write without passing %s\n", F, j, APPROVAL
       }
     }
-  ' "$f"
+  ' "$f" || echo "  FAIL  $(basename "$f"): the rule could not read it"
 done > /tmp/_pkg.txt
 [ -s /tmp/_pkg.txt ] && cat /tmp/_pkg.txt || echo "  ok    no job asks for packages: write"
 grep -q FAIL /tmp/_pkg.txt && FAIL=1; rm -f /tmp/_pkg.txt
@@ -643,7 +785,7 @@ grep -q FAIL /tmp/_pkg.txt && FAIL=1; rm -f /tmp/_pkg.txt
 # No workflow here is called by another: a called workflow's jobs never
 # received their environments' secrets.
 head_ "No job can start workflows; nothing is a called workflow"
-awjobs=$(awk '/^jobs:/{j=1;next} j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/{job=$1} j && /^      actions:[[:space:]]*write/{print FILENAME":"job}' "$WF"/*.y*ml)
+awjobs=$(awk '/^jobs:/{j=1;next} j && /^  [A-Za-z0-9_-]+:[[:space:]]*$/{job=$1} j && (/^      ["\047]?actions["\047]?:[[:space:]]*["\047]?write/ || /^    permissions:[[:space:]]*write-all/){print FILENAME":"job}' "$WF"/*.y*ml)
 if [ -z "$awjobs" ]; then ok "no job has actions: write"; else bad "jobs that can start workflows: $(printf '%s' "$awjobs" | tr '\n' ' ')"; fi
 calls=$(grep -rnE '^[[:space:]]+uses:[[:space:]]*\./\.github/workflows/' "$WF" 2>/dev/null || true)
 if [ -z "$calls" ]; then ok "no job calls another workflow"
@@ -733,6 +875,32 @@ for f in "$WF"/*.y*ml scripts/*.sh scripts/withdraw/*.sh; do
 done > /tmp/_push.txt
 if [ -s /tmp/_push.txt ]; then bad "writes to a branch:"; sed 's/^/        /' /tmp/_push.txt; else ok "none"; fi
 rm -f /tmp/_push.txt
+
+# ── 12h. the GitHub App's key reaches only the jobs listed here ──────────────
+# rules-gate and cve-autofix both hold the key of the owner's GitHub App, which
+# posts the rules gate's verdict and opens the bots' pull requests. Any other
+# job in either environment could post a passing verdict for any commit, so
+# only these may name them; adding one changes this file, which the rules gate
+# hands to the owner. An environment that is not a plain name ("?") counts.
+head_ "The app's key reaches only the listed jobs"
+APP_KEY_JOBS="rules-gate:rules_gate.yaml:verdict
+  cve-autofix:scan_vulnerabilities.yaml:auto_fix
+  cve-autofix:scan_vulnerabilities.yaml:go_fix"
+for f in "$WF"/*.y*ml; do
+  awk -v F="$(basename "$f")" -v LISTED="$(printf '%s' "$APP_KEY_JOBS" | tr '\n' ' ')" "$JOBS_AWK"'
+    END {
+      n = split(LISTED, a, " "); for (i = 1; i <= n; i++) listed[a[i]] = 1
+      for (i = 1; i <= jm; i++) {
+        j = jorder[i]; e = jenv[j]
+        if (e != "rules-gate" && e != "cve-autofix" && e != "?") continue
+        if ((e ":" F ":" j) in listed) printf "  ok    %s:%s (%s) listed\n", F, j, e
+        else printf "  FAIL  %s:%s is in the %s environment and not listed\n", F, j, e
+      }
+    }
+  ' "$f" || echo "  FAIL  $(basename "$f"): the rule could not read it"
+done > /tmp/_appkey.txt
+[ -s /tmp/_appkey.txt ] && cat /tmp/_appkey.txt || echo "  ok    no job in an environment with the app's key"
+grep -q FAIL /tmp/_appkey.txt && FAIL=1; rm -f /tmp/_appkey.txt
 
 # ── 13. every pin resolves to the version its comment claims ─────────────────
 # A SHA that is real but belongs to a different release is indistinguishable
